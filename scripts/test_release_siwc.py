@@ -71,7 +71,10 @@ class ReleaseTest(unittest.TestCase):
         )
         smoke = self.client.invoke_with_response_stream.call_args.kwargs
         self.assertEqual(smoke["Qualifier"], "blue")
-        self.assertNotIn("authorization", json.loads(smoke["Payload"])["headers"])
+        event = json.loads(smoke["Payload"])
+        self.assertEqual(event["headers"], {"content-type": "application/json"})
+        self.assertNotIn("identity", event["requestContext"])
+        self.assertEqual(json.loads(event["body"]), [])
         self.assertIn("previous green version **12**", self.summary.read_text())
 
     def test_failed_smoke_never_promotes(self):

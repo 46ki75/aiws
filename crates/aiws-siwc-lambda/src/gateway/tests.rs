@@ -1,7 +1,7 @@
 use std::{future::ready, time::Duration};
 
 use anyhow::{Context, Result};
-use axum::{body::Body, extract::Request as AxumRequest, http::header, routing::post};
+use axum::{body::Body, extract::Request as AxumRequest, routing::post};
 use futures_util::{StreamExt, stream};
 use lambda_http::{LambdaEvent, StreamAdapter, request::LambdaRequest, service_fn};
 use serde_json::json;
@@ -37,10 +37,7 @@ async fn streams_the_first_event_before_the_response_finishes() -> Result<()> {
             assert_eq!(request.uri(), "/v1/responses?beta=true");
             assert!(!request.headers().contains_key("x-api-key"));
             assert!(request.request_context_ref().is_none());
-            assert_eq!(
-                request.headers()[header::AUTHORIZATION],
-                "Bearer synthetic-key"
-            );
+            assert!(!request.headers().contains_key(header::AUTHORIZATION));
             assert_eq!(
                 request.extensions().get::<IpAddr>().copied(),
                 Some("2001:db8::1".parse().expect("test IPv6"))
@@ -100,40 +97,50 @@ async fn never_uses_forwarded_headers_as_the_client_address() -> Result<()> {
 }
 
 #[tokio::test]
-async fn messages_authenticates_the_bearer_token_not_the_gateway_key() -> Result<()> {
-    let token = "synthetic-proxy-key-0123456789abcdef";
-    let proxy = aiws_siwc::InferenceProxy::from_tokens(token.into(), "upstream")?;
-    let mut request: Request = event("/siwc/api-key/v1/messages", None)?.into();
-    request
-        .headers_mut()
-        .insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
-    // An invalid body stops the authenticated request before upstream inference.
-    *request.body_mut() = lambda_http::Body::Text("[]".into());
-    let response = handle(proxy.router(), request).await?;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-
-    let mut request: Request = event("/siwc/api-key/v1/messages", None)?.into();
-    request.headers_mut().remove(header::AUTHORIZATION);
-    request.headers_mut().insert("x-api-key", token.parse()?);
-    let response = handle(proxy.router(), request).await?;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    let body = axum::body::to_bytes(response.into_body(), 4096).await?;
-    assert!(!std::str::from_utf8(&body)?.contains("x-api-key"));
+async fn gateway_key_alone_reaches_input_validation_on_all_routes() -> Result<()> {
+    let proxy = aiws_siwc::InferenceProxy::for_gateway(Some("upstream")).await?;
+    for (route, status) in [
+        ("responses", StatusCode::UNPROCESSABLE_ENTITY),
+        ("messages", StatusCode::BAD_REQUEST),
+        ("chat/completions", StatusCode::BAD_REQUEST),
+    ] {
+        let mut request: Request = event(&format!("/siwc/api-key/v1/{route}"), None)?.into();
+        request.headers_mut().remove(header::AUTHORIZATION);
+        // Deliberately malformed so no inference can run.
+        *request.body_mut() = lambda_http::Body::Text("[]".into());
+        let response = handle(proxy.router(), request).await?;
+        assert_eq!(response.status(), status, "{route}");
+    }
     Ok(())
 }
 
 #[tokio::test]
-async fn host_credentials_protect_the_release_smoke_test_route() -> Result<()> {
-    let key = "synthetic-proxy-key-0123456789abcdef";
-    assert!(aiws_siwc::InferenceProxy::from_tokens(key.into(), key).is_err());
-    let proxy = aiws_siwc::InferenceProxy::from_tokens(key.into(), "upstream")?;
-    let mut request: Request = event("/siwc/api-key/v1/responses", None)?.into();
-    request.headers_mut().remove(header::AUTHORIZATION);
-    let response = handle(proxy.router(), request).await?;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    let body = axum::body::to_bytes(response.into_body(), 4096).await?;
-    let error: serde_json::Value = serde_json::from_slice(&body)?;
-    assert_eq!(error["error"]["type"], "authentication_error");
+async fn headers_cannot_replace_the_gateway_key_id() -> Result<()> {
+    let proxy = aiws_siwc::InferenceProxy::for_gateway(Some("upstream")).await?;
+    for (route, id) in [
+        ("responses", None),
+        ("messages", None),
+        ("chat/completions", None),
+        ("responses", Some("")),
+        ("responses", Some(" ")),
+        ("responses", Some("-")),
+    ] {
+        let mut request: Request = event(&format!("/siwc/api-key/v1/{route}"), None)?.into();
+        let Some(RequestContext::ApiGatewayV1(context)) =
+            request.extensions_mut().get_mut::<RequestContext>()
+        else {
+            anyhow::bail!("missing REST context")
+        };
+        context.identity.api_key_id = id.map(str::to_owned);
+        request.headers_mut().insert("x-api-key-id", "pi".parse()?);
+        *request.body_mut() = lambda_http::Body::Text("[]".into());
+        let response = handle(proxy.router(), request).await?;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{route}");
+        assert!(!response.headers().contains_key(header::WWW_AUTHENTICATE));
+        let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+        let error: serde_json::Value = serde_json::from_slice(&body)?;
+        assert_eq!(error["error"]["type"], "authentication_error");
+    }
     Ok(())
 }
 

@@ -53,7 +53,7 @@ resource "aws_api_gateway_method" "siwc" {
   resource_id = each.value.id
   http_method = "POST"
 
-  # API Gateway meters X-API-Key; the proxy authenticates the separate Bearer token.
+  # These routes accept only the usage-plan key, not a JWT or a proxy secret.
   authorization    = "NONE"
   api_key_required = true
 }

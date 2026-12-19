@@ -19,11 +19,9 @@ resource "aws_iam_role_policy" "parameters" {
   policy = jsonencode({
     Version = "2012-10-17"
     Statement = [{
-      Effect = "Allow"
-      Action = "ssm:GetParameters"
-      Resource = [for token in ["proxy", "access"] :
-        "arn:aws:ssm:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:parameter/${local.function_name}-${token}-token"
-      ]
+      Effect   = "Allow"
+      Action   = "ssm:GetParameters"
+      Resource = "arn:aws:ssm:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:parameter/${local.function_name}-access-token"
     }]
   })
 }

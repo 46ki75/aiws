@@ -24,10 +24,9 @@ use super::RefreshSpawner;
 use crate::{ISSUER, PLAN_SCOPE, RESOURCE};
 
 const ACCESS_TOKEN: &str = "AIWS_SIWC_ACCESS_TOKEN";
-pub(super) const PROXY_TOKEN: &str = "AIWS_SIWC_PROXY_TOKEN";
 pub(super) const REDIS_URL: &str = "REDIS_URL";
 const KV_URL: &str = "KV_URL";
-const SETTINGS: [&str; 4] = [ACCESS_TOKEN, PROXY_TOKEN, REDIS_URL, KV_URL];
+const SETTINGS: [&str; 3] = [ACCESS_TOKEN, REDIS_URL, KV_URL];
 const MAX_IMPORT_BYTES: u64 = 1024 * 1024;
 const RETRY_DELAY: Duration = Duration::from_secs(10);
 const CONTENTION_DELAY: Duration = Duration::from_secs(1);

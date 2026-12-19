@@ -118,6 +118,7 @@ impl Store {
         };
         let mut scope = Sha256::new();
         match auth {
+            ClientAuth::Gateway => anyhow::bail!("Gateway history requires per-client isolation"),
             ClientAuth::ApiKey(key) => scope.update(key.0.as_bytes()),
             ClientAuth::LoopbackWithoutKey => scope.update(Uuid::new_v4().as_bytes()),
         }

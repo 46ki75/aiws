@@ -11,6 +11,9 @@ AWS provider to the same account.
 | stg | `211307046118` | [stg](../terraform/environments/stg/) |
 | prod | `722285836028` | [prod](../terraform/environments/prod/) |
 
+If dev already runs the two-credential Lambda, [upgrade it before updating
+the permissions boundary](../terraform/modules/siwc-lambda/DEPLOY.md#upgrade-from-two-client-credentials).
+
 Run from the repository root with bootstrap credentials that can manage the
 stack, S3 bucket, and IAM resources in the selected account. For dev, check
 the [regional logging role](#api-gateway-logging) before deploying. Creating

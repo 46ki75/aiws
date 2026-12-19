@@ -24,7 +24,7 @@ use tokio::signal::unix::{SignalKind, signal};
 use url::Url;
 
 pub use auth::seed_redis;
-use auth::{Authorization, Failure, PROXY_TOKEN};
+use auth::{Authorization, Failure};
 
 const PATH: &str = "/v1/responses";
 const REQUEST_ID: &str = "x-request-id";
@@ -79,6 +79,11 @@ impl RefreshSpawner {
     }
 }
 
+/// Request extension set by a trusted host only after checking gateway authorization.
+/// Never derive this marker from client-supplied headers.
+#[derive(Clone, Copy)]
+pub struct GatewayAuthorized;
+
 /// The proxy router and its shared OAuth state.
 pub struct InferenceProxy {
     router: Router,
@@ -86,33 +91,27 @@ pub struct InferenceProxy {
 }
 
 impl InferenceProxy {
-    /// Loads settings from the environment and requires a downstream API key.
+    /// Loads standalone settings from the environment and requires a downstream API key.
     pub async fn from_env() -> Result<Self> {
-        Self::configured(false).await
+        let key = ProxyKey::new(std::env::var("AIWS_SIWC_PROXY_TOKEN").ok())?;
+        Self::configured(ClientAuth::ApiKey(key)).await
     }
 
-    /// Uses distinct client and upstream tokens supplied by the host, without refresh or history.
-    pub fn from_tokens(proxy_token: String, access_token: &str) -> Result<Self> {
-        ensure!(
-            proxy_token != access_token.trim(),
-            "Use a separate proxy API key"
-        );
-        let client_auth = ClientAuth::ApiKey(ProxyKey::new(Some(proxy_token))?);
-        Self::new(
-            Authorization::from_access_token(access_token)?,
-            client_auth,
-            None,
-        )
+    /// Requires [`GatewayAuthorized`] on every request. If the host supplies no
+    /// upstream token, load upstream credentials from the process environment.
+    pub async fn for_gateway(access_token: Option<&str>) -> Result<Self> {
+        match access_token {
+            Some(token) => Self::new(
+                Authorization::from_access_token(token)?,
+                ClientAuth::Gateway,
+                None,
+            ),
+            None => Self::configured(ClientAuth::Gateway).await,
+        }
     }
 
-    async fn configured(disable_client_auth: bool) -> Result<Self> {
-        let mut settings = auth::load_process_settings(&history::SETTINGS)?;
-        let token = settings.remove(PROXY_TOKEN);
-        let client_auth = if disable_client_auth {
-            ClientAuth::LoopbackWithoutKey
-        } else {
-            ClientAuth::ApiKey(ProxyKey::new(token)?)
-        };
+    async fn configured(client_auth: ClientAuth) -> Result<Self> {
+        let settings = auth::load_process_settings(&history::SETTINGS)?;
         let history = history::Store::from_settings(&settings, &client_auth)?;
         Self::new(
             Authorization::from_settings(settings).await?,
@@ -153,7 +152,11 @@ pub async fn serve(address: SocketAddr, disable_client_auth: bool) -> Result<()>
         !disable_client_auth || address.ip().is_loopback(),
         "--dangerously-disable-client-auth requires a loopback address"
     );
-    let proxy = InferenceProxy::configured(disable_client_auth).await?;
+    let proxy = if disable_client_auth {
+        InferenceProxy::configured(ClientAuth::LoopbackWithoutKey).await?
+    } else {
+        InferenceProxy::from_env().await?
+    };
     let mut interrupt =
         signal(SignalKind::interrupt()).context("Cannot register SIGINT handler")?;
     let mut terminate =
@@ -186,6 +189,7 @@ pub async fn serve(address: SocketAddr, disable_client_auth: bool) -> Result<()>
 
 #[derive(Clone)]
 enum ClientAuth {
+    Gateway,
     ApiKey(ProxyKey),
     LoopbackWithoutKey,
 }
@@ -245,8 +249,19 @@ async fn authorize_client(
 ) -> Response {
     let messages = request.uri().path() == messages::PATH;
     match auth {
+        ClientAuth::Gateway if request.extensions().get::<GatewayAuthorized>().is_none() => {
+            authentication_error(messages, "Missing API Gateway authorization")
+        }
         ClientAuth::ApiKey(key) if !key.authorizes(request.headers(), messages) => {
-            missing_proxy_key(messages)
+            let mut response = authentication_error(
+                messages,
+                "Provide the configured proxy API key as a bearer token",
+            );
+            response.headers_mut().insert(
+                header::WWW_AUTHENTICATE,
+                HeaderValue::from_static("Bearer realm=\"aiws-siwc\""),
+            );
+            response
         }
         ClientAuth::LoopbackWithoutKey if !has_loopback_host(request.headers()) => {
             let message = "Expected a loopback Host header";
@@ -260,18 +275,12 @@ async fn authorize_client(
     }
 }
 
-fn missing_proxy_key(messages: bool) -> Response {
-    let message = "Provide the configured proxy API key as a bearer token";
-    let mut response = if messages {
+fn authentication_error(messages: bool, message: &str) -> Response {
+    if messages {
         messages::error(StatusCode::UNAUTHORIZED, message)
     } else {
         api_error(StatusCode::UNAUTHORIZED, "authentication_error", message)
-    };
-    response.headers_mut().insert(
-        header::WWW_AUTHENTICATE,
-        HeaderValue::from_static("Bearer realm=\"aiws-siwc\""),
-    );
-    response
+    }
 }
 
 fn router(proxy: Proxy, auth: ClientAuth) -> Router {

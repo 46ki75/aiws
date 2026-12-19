@@ -2,7 +2,7 @@ use std::{convert::Infallible, net::IpAddr};
 
 use axum::{
     Router,
-    http::StatusCode,
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use lambda_http::{Request, RequestExt, request::RequestContext, tower::ServiceExt};
@@ -11,9 +11,9 @@ use lambda_http::{Request, RequestExt, request::RequestContext, tower::ServiceEx
 mod tests;
 
 pub(super) async fn handle(router: Router, mut request: Request) -> Result<Response, Infallible> {
-    // Both the REST context and the header can contain the gateway's metering key.
-    // Messages would otherwise authenticate that key instead of the Bearer token.
+    // Neither raw client credentials nor the REST context belong in the proxy.
     request.headers_mut().remove("x-api-key");
+    request.headers_mut().remove(header::AUTHORIZATION);
     let Some(RequestContext::ApiGatewayV1(context)) =
         request.extensions_mut().remove::<RequestContext>()
     else {
@@ -29,7 +29,6 @@ pub(super) async fn handle(router: Router, mut request: Request) -> Result<Respo
     }
 
     // lambda_http adds the deployment stage to the URI, but not to the event path.
-    // Only the API-key route can use the single-user proxy's authentication policy.
     let Some(path) = request
         .raw_http_path()
         .strip_prefix("/siwc/api-key")
@@ -46,5 +45,14 @@ pub(super) async fn handle(router: Router, mut request: Request) -> Result<Respo
         return Ok(StatusCode::BAD_REQUEST.into_response());
     };
     *request.uri_mut() = uri;
+
+    // Only trust the gateway's key ID on methods that require a usage-plan key.
+    if let Some(id) = context.identity.api_key_id.as_deref().map(str::trim)
+        && !matches!(id, "" | "-")
+    {
+        request
+            .extensions_mut()
+            .insert(aiws_siwc::GatewayAuthorized);
+    }
     router.oneshot(request).await
 }

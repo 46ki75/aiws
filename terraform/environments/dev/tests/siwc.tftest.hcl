@@ -93,12 +93,13 @@ run "bootstrap" {
   assert {
     condition = (
       aws_lambda_function.siwc.environment[0].variables == tomap({ AIWS_SIWC_PARAMETER_PREFIX = "aiws-dev-siwc" }) &&
-      toset(jsondecode(aws_iam_role_policy.parameters.policy).Statement[0].Resource) == toset([
-        "arn:aws:ssm:ap-northeast-1:741297776677:parameter/aiws-dev-siwc-proxy-token",
-        "arn:aws:ssm:ap-northeast-1:741297776677:parameter/aiws-dev-siwc-access-token",
-      ])
+      jsondecode(aws_iam_role_policy.parameters.policy).Statement == [{
+        Effect   = "Allow"
+        Action   = "ssm:GetParameters"
+        Resource = "arn:aws:ssm:ap-northeast-1:741297776677:parameter/aiws-dev-siwc-access-token"
+      }]
     )
-    error_message = "Pass only the parameter prefix and scope SSM reads to the two dev secrets."
+    error_message = "Pass only the parameter prefix and scope SSM reads to the upstream dev access token."
   }
 
   assert {

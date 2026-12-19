@@ -16,6 +16,11 @@ fn configured(entries: &[(&str, &str)]) -> Result<Option<Store>> {
 }
 
 #[test]
+fn gateway_clients_cannot_share_a_standalone_history_scope() {
+    assert!(Store::new("redis://127.0.0.1:6379", &ClientAuth::Gateway).is_err());
+}
+
+#[test]
 fn sharing_requires_explicit_opt_in_and_dedicated_urls_take_precedence() -> Result<()> {
     let redis = "redis://127.0.0.1:6379";
     assert!(configured(&[(REDIS_URL, redis), (BUDGET, "10000")])?.is_none());

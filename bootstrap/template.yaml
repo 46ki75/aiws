@@ -110,7 +110,6 @@ Resources:
             Action: [logs:CreateLogStream, logs:PutLogEvents, ssm:GetParameters]
             Resource:
               - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/aiws-${Environment}-siwc:*'
-              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/aiws-${Environment}-siwc-proxy-token'
               - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/aiws-${Environment}-siwc-access-token'
             Condition:
               ArnEquals:

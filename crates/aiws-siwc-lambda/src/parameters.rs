@@ -8,7 +8,7 @@ use aws_smithy_http_client::{Builder, tls};
 pub(super) async fn load_proxy() -> Result<InferenceProxy> {
     let prefix = match env::var("AIWS_SIWC_PARAMETER_PREFIX") {
         Ok(prefix) => prefix,
-        Err(env::VarError::NotPresent) => return InferenceProxy::from_env().await,
+        Err(env::VarError::NotPresent) => return InferenceProxy::for_gateway(None).await,
         Err(error) => return Err(error).context("Invalid AIWS_SIWC_PARAMETER_PREFIX"),
     };
     let http = Builder::new()
@@ -20,24 +20,18 @@ pub(super) async fn load_proxy() -> Result<InferenceProxy> {
         .http_client(http)
         .load()
         .await;
-    let proxy = format!("{prefix}-proxy-token");
     let access = format!("{prefix}-access-token");
     let response = aws_sdk_ssm::Client::new(&config)
         .get_parameters()
-        .names(&proxy)
         .names(&access)
         .with_decryption(true)
         .send()
         .await
-        .context("Cannot load SIWC credentials from Parameter Store")?;
-    let parameters = response.parameters();
-    InferenceProxy::from_tokens(
-        secret(parameters, &proxy)?.to_owned(),
-        secret(parameters, &access)?,
-    )
+        .context("Cannot load the SIWC access token from Parameter Store")?;
+    InferenceProxy::for_gateway(Some(secret(response.parameters(), &access)?)).await
 }
 
-// GetParameters returns results alphabetically and can succeed with missing names.
+// GetParameters can succeed with a missing name.
 fn secret<'a>(parameters: &'a [Parameter], name: &str) -> Result<&'a str> {
     parameters
         .iter()

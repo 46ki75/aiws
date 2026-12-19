@@ -4,11 +4,7 @@
     "aiws-dev-siwc": {
       "baseUrl": "https://6v68nohmqb.execute-api.ap-northeast-1.amazonaws.com/dev/siwc/api-key",
       "api": "anthropic-messages",
-      "apiKey": "$AIWS_SIWC_PROXY_TOKEN",
-      "authHeader": true,
-      "headers": {
-        "x-api-key": "$AIWS_GATEWAY_KEY"
-      },
+      "apiKey": "$AIWS_GATEWAY_KEY",
       "compat": {
         "forceAdaptiveThinking": true,
         "supportsTemperature": false,

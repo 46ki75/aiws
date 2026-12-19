@@ -6,6 +6,18 @@ controls code deployment and alias targets. `blue` is for testing; `green` is th
 live target. The [Regional REST API](../proxy-api/) invokes only `green`.
 Its public endpoint is disabled by default.
 
+## Upgrade from two client credentials
+
+Keep the endpoint disabled during migration. [Sign in with ChatGPT](#sign-in-with-chatgpt)
+if needed, then [release](#deploy-or-roll-back) the new Lambda **before** updating
+bootstrap and applying Terraform. Both IAM changes remove access to the old proxy
+secret. Terraform does not update existing Lambda code. Verify that the deployed
+stage requires a key on all three methods before enabling access.
+
+Keep the old parameter for rollback. To roll back to a two-credential version,
+first restore its SSM read permission in both the bootstrap boundary and the
+execution role, and restore the client's Bearer header.
+
 ## First deployment
 
 Update the [dev bootstrap](../../../bootstrap/DEPLOY.md) in account `741297776677`,
@@ -22,11 +34,8 @@ mise install
 rustup toolchain install --no-self-update
 ```
 
-With credentials that can write to Parameter Store, create
-`aiws-dev-siwc-proxy-token` in `ap-northeast-1` as a `SecureString` using the
-default `aws/ssm` key. Use a separate random Bearer token of at least 32
-printable ASCII characters without spaces. [Sign in with ChatGPT](#sign-in-with-chatgpt)
-to set the upstream token. Never pass either value to Terraform or GitHub Actions.
+[Sign in with ChatGPT](#sign-in-with-chatgpt) to set the upstream access token.
+Never pass it to Terraform, GitHub Actions, or inference clients.
 
 Dev uses shared concurrency while the quota request is pending. Select the
 [shared Terraform role](../../../bootstrap/DEPLOY.md#run-terraform-locally) and
@@ -59,12 +68,12 @@ mise run --silent siwc:login:dev
 
 The task checks the dev account before opening your browser. Grant ChatGPT
 plan access. The task writes only the access token to `aiws-dev-siwc-access-token`
-as a `SecureString` in `ap-northeast-1`, replacing the previous value. It does
-not change the proxy token, gateway keys, or deployed Lambda versions.
+as a `SecureString` in `ap-northeast-1` using the default `aws/ssm` key. It
+replaces the previous value without changing gateway keys or Lambda versions.
 
 Repeat the task when the access token expires. There is no automatic refresh or
-conversation history yet. Lambda loads both tokens at cold start; warm instances
-keep their previous values. Rolling back a release does not roll back secrets.
+conversation history yet. Lambda loads the token at cold start; warm instances
+keep their previous value. Rolling back a release does not roll back secrets.
 
 ## Client keys and usage
 
@@ -75,16 +84,15 @@ method at 1 request per second with a burst of 5, shared across clients.
 [These limits are best effort](https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-api-usage-plans.html),
 not ceilings on simultaneous streams, inference tokens, or cost.
 
-Send both headers on every request:
+Send `X-API-Key: <gateway key>` on every `/siwc/api-key` request. No Bearer
+token is required. API Gateway checks the key; Lambda requires its ID in the
+REST request context and strips client credentials before routing. Restrict
+direct Lambda invocation: an IAM caller with invoke permission can supply
+that context. The `/siwc/jwt` routes are not configured.
 
-| Header | Purpose |
-| --- | --- |
-| `X-API-Key: <gateway key>` | API Gateway metering and quota checks before Lambda |
-| `Authorization: Bearer <proxy token>` | Proxy authentication, including Messages |
-
-For an existing function, **release the updated Lambda before enabling the
-endpoint**. Terraform does not replace deployed code. Older versions prefer
-`X-API-Key` over the Bearer token on Messages and will reject these requests.
+**Anyone with a valid key can use all three routes.** [AWS advises against
+using usage-plan keys alone for access control](https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-api-usage-plans.html#apigateway-usage-plans-best-practices).
+The key ID check is not a second authorization layer.
 
 After applying Terraform, retrieve the Pi key without printing it. Use a
 private shell with tracing disabled. Terraform outputs key IDs, not values,
@@ -139,17 +147,18 @@ in the dev root, then review and apply the plan. The limit covers both aliases
 together. [Lambda requires 100 executions to remain unreserved](https://docs.aws.amazon.com/lambda/latest/dg/configuration-concurrency.html).
 
 To accept public requests, set `public_endpoint_enabled = true` in the dev root,
-then review and apply again. Test the two layers without making an inference:
+then review and apply again. Test with a JSON array so a valid key reaches
+request validation without starting inference:
 
 ```sh
 url=$(terraform -chdir=terraform/environments/dev output -json proxy_api | jq -er .invoke_url)
-curl -i --json '{}' "$url/siwc/api-key/v1/responses"
-printf 'X-API-Key: %s\n' "$AIWS_GATEWAY_KEY" | curl -i -H @- --json '{}' "$url/siwc/api-key/v1/responses"
+curl -i --json '[]' "$url/siwc/api-key/v1/responses"
+printf 'X-API-Key: %s\n' "$AIWS_GATEWAY_KEY" | curl -i -H @- --json '[]' "$url/siwc/api-key/v1/responses"
 ```
 
-Expect `403` from API Gateway without its key, then `401` from the proxy without
-its Bearer token. Both headers are required for `POST /siwc/api-key/v1/responses`,
-`/siwc/api-key/v1/chat/completions`, and `/siwc/api-key/v1/messages`.
+Expect `403` from API Gateway without a key, then `422` from the Responses
+handler with a valid key. The same test with a valid key returns `400` on
+`/siwc/api-key/v1/chat/completions` and `/siwc/api-key/v1/messages`.
 
 ## Configure Pi
 
@@ -162,9 +171,10 @@ Before sending credentials, verify that `baseUrl` is the [enabled dev stage
 URL](#enable-the-dev-endpoint) followed by `/siwc/api-key`. Pi's Anthropic
 Messages client appends `/v1/messages` itself.
 
-Start Pi with [the gateway key](#client-keys-and-usage) in `AIWS_GATEWAY_KEY`
-and the raw proxy token in `AIWS_SIWC_PROXY_TOKEN`. Export both in the shell
-that launches Pi. Do not give Pi the upstream OAuth token.
+Export [the gateway key](#client-keys-and-usage) as `AIWS_GATEWAY_KEY` in the
+shell that launches Pi. The Messages client sends `apiKey` as `X-API-Key`.
+If upgrading the example, replace the provider entry rather than keeping the
+old `authHeader` and `headers` fields.
 
 ```sh
 pi --list-models aiws-dev-siwc
@@ -179,10 +189,10 @@ Run **Actions → Release SIWC → Run workflow** on `main`:
 - **rollback** skips the build. Enter the previous green version number from the
   deployment summary in `rollback_version`.
 
-Both operations move `blue` first and invoke it directly with an unauthenticated
-REST event, bypassing API Gateway. The test checks the executed version and a
-streamed `401` authentication error. It does not test the gateway key or
-upstream token, or make an inference request. If the test fails, `green` stays
+Both operations move `blue` first and invoke it directly with a REST event
+that lacks a gateway key ID. The test checks the executed version and a
+streamed `401` authentication error. It bypasses API Gateway and does not
+perform inference or verify the upstream token. If the test fails, `green` stays
 unchanged. Otherwise the workflow records the previous
 version and [conditionally updates the alias](https://docs.aws.amazon.com/lambda/latest/api/API_UpdateAlias.html).
 If the update result is unclear, check the live target before retrying:

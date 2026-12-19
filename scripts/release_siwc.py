@@ -37,13 +37,14 @@ def publish(client, function, package):
 
 
 def smoke_test(client, function, candidate):
-    # Exercise the real REST adapter without credentials or an upstream inference.
+    # Omit the validated key ID and use an invalid body so even an auth regression
+    # cannot send a smoke test to the upstream inference service.
     event = {
         "path": "/siwc/api-key/v1/responses",
         "httpMethod": "POST",
         "requestContext": {"httpMethod": "POST", "stage": "dev"},
         "headers": {"content-type": "application/json"},
-        "body": "{}",
+        "body": "[]",
     }
     response = client.invoke_with_response_stream(
         FunctionName=function, Qualifier="blue", Payload=json.dumps(event).encode()
