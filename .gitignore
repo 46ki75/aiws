@@ -2,3 +2,8 @@
 *.tfstate
 *.tfstate.*
 *.tfplan
+
+/target/
+.env
+.env.*
+!.env.example

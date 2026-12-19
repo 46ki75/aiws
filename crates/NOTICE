@@ -1,0 +1,7 @@
+The aiws-siwc proxy and tests are a one-time fork of 46ki75/modx
+(https://github.com/46ki75/modx), commit
+5a70fbb12013093055013047565a034dfff76d5dd242bf1dbc9176247f78c37b.
+
+Modified 2026-12-19: renamed the proxy, configuration and storage namespaces,
+and replaced the Vercel entry point with aiws-siwc-lambda for AWS Lambda.
+Both Rust crates are licensed under AGPL-3.0-only. See LICENSE in this directory.

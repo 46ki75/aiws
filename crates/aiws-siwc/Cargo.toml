@@ -1,0 +1,38 @@
+[package]
+name = "aiws-siwc"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+axum = { workspace = true, features = ["http1", "json", "tokio"] }
+clap = { version = "4", features = ["derive"] }
+open = "5"
+openidconnect = { version = "4.1", default-features = false, features = ["reqwest", "timing-resistant-secret-traits"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+async-stream = "0.3"
+eventsource-stream = "0.2"
+futures-util.workspace = true
+redis = { version = "1", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots"] }
+sha2 = "0.10"
+subtle = "2"
+tokio = { workspace = true, features = ["signal"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tracing-subscriber.workspace = true
+zstd = { version = "0.14", default-features = false }
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile.workspace = true
+tracing-subscriber = { workspace = true, features = ["json"] }
+
+[lints]
+workspace = true
