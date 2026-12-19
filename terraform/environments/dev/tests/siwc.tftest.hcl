@@ -180,7 +180,7 @@ run "jwt_role" {
   }
 }
 
-run "stg_outbound_federation" {
+run "stg_proxy" {
   command = plan
 
   module {
@@ -197,7 +197,7 @@ run "stg_outbound_federation" {
     target          = module.account_baseline.data.aws_cloudformation_stack.bootstrap
     override_during = plan
     values = {
-      parameters = { GitHubOidcProvider = "disabled" }
+      parameters = { GitHubOidcProvider = "create" }
       outputs    = { ApplicationRoleBoundaryArn = "arn:aws:iam::211307046118:policy/aiws-stg-siwc-boundary" }
     }
   }
@@ -206,6 +206,29 @@ run "stg_outbound_federation" {
     target          = module.account_baseline.aws_iam_outbound_web_identity_federation.account[0]
     override_during = plan
     values          = { issuer_identifier = "https://stg.tokens.sts.global.api.aws" }
+  }
+
+  override_resource {
+    target          = module.siwc_lambda.aws_lambda_alias.siwc["green"]
+    override_during = plan
+    values          = { arn = "arn:aws:lambda:ap-northeast-1:211307046118:function:aiws-stg-siwc:green" }
+  }
+
+  override_resource {
+    target          = module.siwc_lambda.aws_iam_role.release[0]
+    override_during = plan
+    values          = { arn = "arn:aws:iam::211307046118:role/aiws-stg-siwc-release" }
+  }
+
+  assert {
+    condition = (
+      output.siwc_lambda.execution_role.name == "aiws-stg-siwc-execution" &&
+      output.siwc_lambda.release_role_arn == "arn:aws:iam::211307046118:role/aiws-stg-siwc-release" &&
+      output.proxy_storage.oauth_table.name == "aiws-stg-oauth" &&
+      output.proxy_api.access_log_group_name == "/aws/apigateway/aiws-stg-proxy" &&
+      output.proxy_api.invoke_url == null
+    )
+    error_message = "Staging needs its own release role and proxy without a public mapping."
   }
 
   assert {
@@ -218,7 +241,7 @@ run "stg_outbound_federation" {
   }
 }
 
-run "prod_outbound_federation" {
+run "prod_proxy" {
   command = plan
 
   module {
@@ -235,7 +258,7 @@ run "prod_outbound_federation" {
     target          = module.account_baseline.data.aws_cloudformation_stack.bootstrap
     override_during = plan
     values = {
-      parameters = { GitHubOidcProvider = "disabled" }
+      parameters = { GitHubOidcProvider = "existing" }
       outputs    = { ApplicationRoleBoundaryArn = "arn:aws:iam::722285836028:policy/aiws-prod-siwc-boundary" }
     }
   }
@@ -244,6 +267,29 @@ run "prod_outbound_federation" {
     target          = module.account_baseline.aws_iam_outbound_web_identity_federation.account[0]
     override_during = plan
     values          = { issuer_identifier = "https://prod.tokens.sts.global.api.aws" }
+  }
+
+  override_resource {
+    target          = module.siwc_lambda.aws_lambda_alias.siwc["green"]
+    override_during = plan
+    values          = { arn = "arn:aws:lambda:ap-northeast-1:722285836028:function:aiws-prod-siwc:green" }
+  }
+
+  override_resource {
+    target          = module.siwc_lambda.aws_iam_role.release[0]
+    override_during = plan
+    values          = { arn = "arn:aws:iam::722285836028:role/aiws-prod-siwc-release" }
+  }
+
+  assert {
+    condition = (
+      output.siwc_lambda.execution_role.name == "aiws-prod-siwc-execution" &&
+      output.siwc_lambda.release_role_arn == "arn:aws:iam::722285836028:role/aiws-prod-siwc-release" &&
+      output.proxy_storage.oauth_table.name == "aiws-prod-oauth" &&
+      output.proxy_api.access_log_group_name == "/aws/apigateway/aiws-prod-proxy" &&
+      output.proxy_api.invoke_url == null
+    )
+    error_message = "Production needs its own release role and proxy without a public mapping."
   }
 
   assert {

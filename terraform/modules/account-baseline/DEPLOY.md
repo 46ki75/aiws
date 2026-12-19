@@ -72,6 +72,6 @@ jwt=$(aws sts get-web-identity-token --profile aiws-dev-jwt --region ap-northeas
 ```
 
 The [token subject](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_outbound_token_claims.html)
-is the IAM role ARN, not the SSO user or session ARN. Only dev configures a
-[proxy that accepts these JWTs](../siwc-lambda/DEPLOY.md#client-authentication).
-Issuance alone does not expose an endpoint.
+is the IAM role ARN, not the SSO user or session ARN. Each environment's
+[proxy](../siwc-lambda/DEPLOY.md#client-authentication) accepts only its own
+issuer, audience, and role ARN. Issuance alone does not expose an endpoint.

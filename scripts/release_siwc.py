@@ -42,7 +42,7 @@ def smoke_test(client, function, candidate):
     event = {
         "path": "/siwc/api-key/v1/responses",
         "httpMethod": "POST",
-        "requestContext": {"httpMethod": "POST", "stage": "dev"},
+        "requestContext": {"httpMethod": "POST"},
         "headers": {"content-type": "application/json"},
         "body": "[]",
     }

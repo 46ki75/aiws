@@ -51,6 +51,23 @@ class LoginTest(unittest.TestCase):
         self.assertEqual(self.write.call_args.kwargs["input"], b"synthetic-access")
         self.assertNotIn("synthetic-", str(args) + self.output.getvalue())
 
+    def test_target_account_and_parameter_must_match(self):
+        for target, account in [("stg", b"211307046118"), ("prod", b"722285836028")]:
+            with self.subTest(target=target):
+                self.write.reset_mock()
+                self.read.side_effect = [b"741297776677"]
+                with self.assertRaisesRegex(SystemExit, target):
+                    login(target)
+                self.write.assert_not_called()
+
+                self.read.side_effect = [account, json.dumps(self.credentials).encode()]
+                login(target)
+                self.write.assert_called_once()
+                args = self.write.call_args.args[0]
+                self.assertEqual(
+                    args[args.index("--name") + 1], f"aiws-{target}-siwc-access-token"
+                )
+
     def test_no_host_id_stops_before_aws(self):
         del os.environ["AIWS_SIWC_HOST_ID"]
         with self.assertRaisesRegex(SystemExit, "AIWS_SIWC_HOST_ID"):

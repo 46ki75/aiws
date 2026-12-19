@@ -26,7 +26,7 @@ Use `create` while the stack owns the provider, including on subsequent updates.
 
 ```sh
 environment=dev  # dev, stg, or prod
-github=disabled  # use create for the current dev stack, existing for an external provider
+github=create  # create for a stack-owned provider, existing to reuse one, disabled for local-only access
 export AWS_REGION=ap-northeast-1
 aws sts get-caller-identity --query Account --output text
 aws cloudformation deploy \
@@ -71,8 +71,9 @@ aws sts get-caller-identity --query Arn --output text
 
 Continue only if the ARN starts with
 `arn:aws:sts::741297776677:assumed-role/aiws-dev-terraform/`.
-For a first deployment, arrange [DNS validation](#proxy-domains). Dev also needs
-the [regional logging check](#api-gateway-logging) and [Lambda package](../terraform/modules/siwc-lambda/DEPLOY.md#first-deployment).
+For a first deployment, arrange [DNS validation](#proxy-domains), check the
+[regional logging role](#api-gateway-logging) and build the [Lambda package](../terraform/modules/siwc-lambda/DEPLOY.md#first-deployment).
+Use the corresponding account, profile, and root for staging or production.
 
 ```sh
 terraform -chdir=terraform/environments/dev init -lockfile=readonly
@@ -99,12 +100,12 @@ The public `ikuma.cloud` hosted zone remains in a separate account.
    health evaluation off. Verify existing records rather than overwriting them.
 
 Provisioning a domain does not expose a stage. Only dev maps its API to the
-[custom domain](../terraform/modules/siwc-lambda/DEPLOY.md#enable-the-dev-endpoint).
+[custom domain](../terraform/modules/siwc-lambda/DEPLOY.md#enable-the-endpoint).
 The default `execute-api` endpoint stays disabled.
 
 ## API Gateway logging
 
-The [dev proxy API](../terraform/modules/proxy-api/logging.tf) manages the
+Each [proxy API](../terraform/modules/proxy-api/logging.tf) manages the
 [CloudWatch Logs role](https://docs.aws.amazon.com/apigateway/latest/developerguide/set-up-logging.html)
 shared by **all REST APIs in the account and Region**. Before the first apply:
 
@@ -146,9 +147,34 @@ require `refs/heads/main` and the workflow name `Terraform`. Protect `main` and
 review changes to workflows; the name is not a unique file identifier.
 
 The `Release SIWC` workflow uses a [separate release role](../terraform/modules/siwc-lambda/DEPLOY.md).
-The dev root enables that role when `GitHubOidcProvider` is `create` or
+Each root enables that role when `GitHubOidcProvider` is `create` or
 `existing`. Setting it to `disabled` removes GitHub trust from the shared role;
-apply Terraform to remove the release role as well.
+apply Terraform locally to remove the release role as well.
+
+## Terraform on GitHub Actions (stg and prod)
+
+Start with `stg`. For each account, [deploy bootstrap](#deploy-bootstrap) manually
+with GitHub access enabled. If the provider does not exist, use `github=create`.
+Protect the matching `aiws-stg` or `aiws-prod` environment with required reviewers
+and restrict deployment to `main`. Check [first-deployment prerequisites](../terraform/modules/siwc-lambda/DEPLOY.md#first-deployment),
+including account-wide federation and regional logging, before approval.
+
+1. Run [Terraform](../.github/workflows/terraform.yml) on `main`, select the
+   environment and leave `apply_plan` blank. Approve the environment to plan.
+2. Review the commit, target and resource actions. Public logs omit attribute
+   values, outputs and Terraform diagnostics because they may contain secrets.
+   Inspect a [local plan](#run-terraform-locally) for details or troubleshooting.
+3. To apply, run the workflow again for the same environment on the same commit,
+   paste the reviewed digest into `apply_plan`, and approve the environment.
+   The job replans and applies its own saved plan only if the changes still match.
+   No plan or state is uploaded. Handle deletions, replacements and state removal
+   locally after review.
+4. [Release SIWC](../terraform/modules/siwc-lambda/DEPLOY.md#deploy-or-roll-back)
+   and verify `green` before enabling the domain mapping.
+
+Both workflows share a concurrency group per environment and a build without
+AWS credentials. Terraform uses the ZIP for initial creation only. Keep using
+local Terraform for dev.
 
 ## Updates and deletion
 
