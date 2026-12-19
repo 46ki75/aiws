@@ -1,0 +1,144 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: Terraform S3 backend and optional GitHub Actions access for one aiws account.
+
+Parameters:
+  Environment:
+    Type: String
+    AllowedValues: [dev, stg, prod]
+  GitHubOidcProvider:
+    Type: String
+    AllowedValues: [disabled, create, existing]
+    Default: disabled
+    Description: Disable GitHub access, create the account's provider, or reuse its existing provider.
+
+Rules:
+  CheckAccount:
+    Assertions:
+      - Assert: !Or
+          - !And
+            - !Equals [!Ref Environment, dev]
+            - !Equals [!Ref 'AWS::AccountId', '741297776677']
+          - !And
+            - !Equals [!Ref Environment, stg]
+            - !Equals [!Ref 'AWS::AccountId', '211307046118']
+          - !And
+            - !Equals [!Ref Environment, prod]
+            - !Equals [!Ref 'AWS::AccountId', '722285836028']
+        AssertDescription: The deployment account must match the selected environment.
+
+Conditions:
+  EnableGitHub: !Not [!Equals [!Ref GitHubOidcProvider, disabled]]
+  CreateProvider: !Equals [!Ref GitHubOidcProvider, create]
+
+Resources:
+  StateBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub 'aiws-${Environment}-tfstate-${AWS::AccountId}'
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  StateBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      Bucket: !Ref StateBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt StateBucket.Arn
+              - !Sub '${StateBucket.Arn}/*'
+            Condition:
+              Bool:
+                aws:SecureTransport: 'false'
+
+  TerraformStateAccess:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub 'aiws-${Environment}-terraform-state'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ListStateBucket
+            Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt StateBucket.Arn
+          - Sid: ReadWriteState
+            Effect: Allow
+            Action: [s3:GetObject, s3:PutObject]
+            Resource: !Sub '${StateBucket.Arn}/aiws/terraform.tfstate'
+          - Sid: ManageStateLock
+            Effect: Allow
+            Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+            Resource: !Sub '${StateBucket.Arn}/aiws/terraform.tfstate.tflock'
+
+  GitHubProvider:
+    Type: AWS::IAM::OIDCProvider
+    Condition: CreateProvider
+    # Other roles in the account can come to depend on this issuer.
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      Url: https://token.actions.githubusercontent.com
+      ClientIdList: [sts.amazonaws.com]
+
+  TerraformDeployRole:
+    Type: AWS::IAM::Role
+    Condition: EnableGitHub
+    Properties:
+      RoleName: !Sub 'aiws-${Environment}-terraform'
+      ManagedPolicyArns:
+        - !Ref TerraformStateAccess
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Federated: !If
+                - CreateProvider
+                - !Ref GitHubProvider
+                - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com'
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                # gh api repos/46ki75/aiws/actions/oidc/customization/sub --jq .sub_claim_prefix
+                token.actions.githubusercontent.com:sub: !Sub 'repo:46ki75@85323087/aiws@1502268128:environment:aiws-${Environment}'
+
+Outputs:
+  StateBucketName:
+    Value: !Ref StateBucket
+  StateAccessPolicyArn:
+    Value: !Ref TerraformStateAccess
+  TerraformDeployRoleArn:
+    Condition: EnableGitHub
+    Value: !GetAtt TerraformDeployRole.Arn
+  BackendConfig:
+    Description: Terraform S3 backend settings for the default workspace.
+    Value: !Sub |-
+      bucket              = "${StateBucket}"
+      key                 = "aiws/terraform.tfstate"
+      region              = "${AWS::Region}"
+      encrypt             = true
+      use_lockfile        = true
+      allowed_account_ids = ["${AWS::AccountId}"]

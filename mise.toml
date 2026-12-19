@@ -1,0 +1,30 @@
+min_version = "2026.12.9"
+
+[settings]
+auto_install = false
+
+[tool_config]
+locked = true
+
+[tools]
+terraform = "1.17.3"
+
+[tasks.fmt]
+run = "terraform fmt -recursive terraform"
+
+[tasks.fmt-check]
+run = "terraform fmt -recursive -check -diff terraform"
+
+[tasks.lint]
+dir = "terraform/environments"
+# -backend=false still reuses an initialized S3 backend in the default data directory.
+env = { TF_DATA_DIR = ".terraform/lint" }
+run = '''
+for environment in dev stg prod; do
+  terraform -chdir="$environment" init -backend=false -input=false -lockfile=readonly
+  terraform -chdir="$environment" validate
+done
+'''
+
+[tasks.check]
+depends = ["fmt-check", "lint"]
