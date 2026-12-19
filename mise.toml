@@ -13,6 +13,7 @@ cargo-lambda = "github:cargo-lambda/cargo-lambda"
 
 [tools]
 "aqua:nextest-rs/nextest/cargo-nextest" = "0.9.154"
+"aqua:taiki-e/cargo-llvm-cov" = "0.9.4"
 "aqua:zizmorcore/zizmor" = "1.33.1"
 "github:jdx/jactionlint" = "2.7.2"
 # Select the standalone CLI archives, not the Linux Python wheels.
@@ -64,10 +65,15 @@ run = "cargo fmt --all -- --check"
 run = "cargo clippy --locked --workspace --all-targets -- -D warnings"
 
 [tasks."rust:test"]
-run = [
-  "cargo nextest run --locked --workspace",
-  "cargo test --locked --workspace --doc",
-]
+run = '''
+if [ "${AIWS_TEST_REPORTS:-}" = 1 ]; then
+  NEXTEST_PROFILE=ci cargo llvm-cov nextest --locked --workspace \
+    --remap-path-prefix --lcov --output-path target/rust.lcov
+else
+  cargo nextest run --locked --workspace
+fi
+cargo test --locked --workspace --doc
+'''
 
 [tasks."rust:test:redis"]
 description = "Test OAuth rotation and history against a disposable AIWS_SIWC_TEST_REDIS_URL"
@@ -104,15 +110,35 @@ done
 [tasks."terraform:test"]
 depends = ["terraform:validate"]
 env = { TF_DATA_DIR = ".terraform/lint" }
-run = "terraform -chdir=terraform/environments/dev test -filter=tests/siwc.tftest.hcl"
+run = '''
+if [ "${AIWS_TEST_REPORTS:-}" = 1 ]; then
+  mkdir -p target
+  set -- -junit-xml="$PWD/target/terraform-junit.xml"
+fi
+terraform -chdir=terraform/environments/dev test -filter=tests/siwc.tftest.hcl "$@"
+'''
+
+[tasks."python:test"]
+run = '''
+if [ "${AIWS_TEST_REPORTS:-}" != 1 ]; then
+  exec python -B -m unittest discover -s scripts
+fi
+mkdir -p target
+export COVERAGE_FILE=target/.coverage
+uv run --no-project --no-python-downloads --python "$(command -v python)" \
+  --with coverage==7.18.0 --with unittest-xml-reporting==4.0.0 --with lxml==6.2.1 sh -ec '
+    python -B -m coverage run --source=scripts --omit="scripts/test_*" \
+      -m xmlrunner discover -s scripts --outsuffix "" --output-file target/python-junit.xml
+    coverage lcov -o target/python.lcov
+  '
+'''
 
 [tasks.lint]
 depends = ["rust:lint", "lint:actions", "terraform:validate"]
 run = "uv lock --check --offline --script scripts/release_siwc.py"
 
 [tasks.test]
-depends = ["rust:test", "terraform:test"]
-run = "python -B -m unittest discover -s scripts"
+depends = ["rust:test", "terraform:test", "python:test"]
 
 [tasks.check]
 depends = ["fmt-check", "lint", "test"]
