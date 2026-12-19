@@ -24,7 +24,10 @@
             "xhigh": "xhigh",
             "max": "max"
           },
-          "input": ["text", "image"],
+          "input": [
+            "text",
+            "image"
+          ],
           "contextWindow": 272000,
           "maxTokens": 128000
         }
