@@ -68,8 +68,8 @@ The stack retains a logging role it created on deletion because API Gateway
 
 ## Run Terraform locally
 
-**Update the dev bootstrap stack first** for the API key, usage plan and log
-group permissions. For a new dev installation, also follow
+**Update the dev bootstrap stack first** for API keys, usage plans, logs and
+outbound identity federation. For a new dev installation, also follow
 [First deployment](../terraform/modules/siwc-lambda/DEPLOY.md#first-deployment).
 
 Each stack creates `aiws-<environment>-terraform` and exports its ARN as
@@ -106,7 +106,9 @@ terraform -chdir=terraform/environments/dev init -lockfile=readonly
 terraform -chdir=terraform/environments/dev plan
 ```
 
-Review and apply the expected changes, then plan again to confirm no changes.
+If the plan proposes creating an outbound issuer, [check the account setting](#dev-outbound-identity-federation)
+before applying. Review and apply the expected changes, then plan again to
+confirm no changes.
 
 The role has state and lock access, read access to this stack, and management
 access to the SSM sharing setting, application storage, Lambda functions and log
@@ -115,6 +117,37 @@ trusted with application data and secrets: it can read gateway keys and change
 Lambda code. It can manage only the two SIWC roles and pass only the execution
 role to Lambda. It cannot update the bootstrap stack, change its own permissions,
 or remove the SIWC [permissions boundary](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html).
+
+## Dev outbound identity federation
+
+Only dev opts into [IAM outbound identity federation](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_outbound_getting_started.html).
+This account-wide setting lets principals that already have `sts:GetWebIdentityToken`
+request signed JWTs. The dev Terraform role can enable and read the setting,
+but cannot disable it or request tokens. This is independent of GitHub OIDC.
+
+Before the first apply, check with the updated dev Terraform role:
+
+```sh
+aws iam get-outbound-web-identity-federation-info --region ap-northeast-1
+```
+
+- `FeatureDisabled`: proceed with the reviewed plan to create the issuer.
+- `JwtVendingEnabled: true`: if Terraform plans to create the issuer, check
+  that no other stack manages it. To adopt it, import by account ID and replan:
+
+  ```sh
+  terraform -chdir=terraform/environments/dev import \
+    'module.account_baseline.aws_iam_outbound_web_identity_federation.account[0]' 741297776677
+  terraform -chdir=terraform/environments/dev plan
+  ```
+
+- For other errors, stop and check the caller and bootstrap permissions.
+
+After applying, `terraform -chdir=terraform/environments/dev output -raw outbound_oidc_issuer`
+returns the account's public issuer URL, not a JWT. The baseline protects the
+issuer with `prevent_destroy`. Enabling issuance does not authorize clients or
+create `/siwc/jwt` routes. Keep using the [Pi API-key configuration](../terraform/modules/siwc-lambda/DEPLOY.md#configure-pi)
+until API Gateway trusts the intended issuer, audience and IAM subject.
 
 ## Optional GitHub Actions access
 

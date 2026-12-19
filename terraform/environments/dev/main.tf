@@ -1,5 +1,7 @@
 module "account_baseline" {
   source = "../../modules/account-baseline"
+
+  outbound_identity_federation = true
 }
 
 module "proxy_storage" {
@@ -34,6 +36,10 @@ module "proxy_api" {
   public_endpoint_enabled = false
   throttling              = { rate = 1, burst = 5 }
   usage_plan              = { daily_quota = 1000, clients = ["pi"] }
+}
+
+output "outbound_oidc_issuer" {
+  value = module.account_baseline.outbound_oidc_issuer
 }
 
 output "proxy_api" {

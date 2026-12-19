@@ -32,6 +32,7 @@ Rules:
         AssertDescription: The deployment account must match the selected environment.
 
 Conditions:
+  IsDev: !Equals [!Ref Environment, dev]
   CreateApiGatewayLogsRole: !Equals [!Ref ApiGatewayLogsRole, create]
   EnableGitHub: !Not [!Equals [!Ref GitHubOidcProvider, disabled]]
   CreateProvider: !Equals [!Ref GitHubOidcProvider, create]
@@ -172,6 +173,15 @@ Resources:
             Effect: Allow
             Action: [cloudformation:DescribeStacks, cloudformation:GetTemplate]
             Resource: !Ref 'AWS::StackId'
+          - !If
+            - IsDev
+            - Sid: EnableOutboundIdentityFederation
+              Effect: Allow
+              Action:
+                - iam:EnableOutboundWebIdentityFederation
+                - iam:GetOutboundWebIdentityFederationInfo
+              Resource: '*'
+            - !Ref 'AWS::NoValue'
           - Sid: ManageDocumentSharingSetting
             Effect: Allow
             Action: [ssm:GetServiceSetting, ssm:UpdateServiceSetting, ssm:ResetServiceSetting]

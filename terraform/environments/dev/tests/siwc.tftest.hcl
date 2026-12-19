@@ -9,6 +9,11 @@ mock_provider "aws" {
     defaults        = { region = "ap-northeast-1" }
   }
 
+  mock_resource "aws_iam_outbound_web_identity_federation" {
+    override_during = plan
+    defaults        = { issuer_identifier = "https://dev.tokens.sts.global.api.aws" }
+  }
+
   mock_resource "aws_api_gateway_rest_api" {
     override_during = plan
     defaults        = { id = "abc123" }
@@ -39,6 +44,19 @@ override_resource {
   target          = module.siwc_lambda.aws_lambda_alias.siwc["green"]
   override_during = plan
   values          = { arn = "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc:green" }
+}
+
+run "outbound_federation_defaults_off" {
+  command = plan
+
+  module {
+    source = "../../modules/account-baseline"
+  }
+
+  assert {
+    condition     = length(aws_iam_outbound_web_identity_federation.account) == 0 && output.outbound_oidc_issuer == null
+    error_message = "Accounts must opt in before Terraform manages their outbound issuer."
+  }
 }
 
 run "bootstrap" {
@@ -413,6 +431,11 @@ run "github_disabled" {
         TerraformDeployRoleArn = "arn:aws:iam::741297776677:role/aiws-dev-terraform"
       }
     }
+  }
+
+  assert {
+    condition     = output.outbound_oidc_issuer == "https://dev.tokens.sts.global.api.aws"
+    error_message = "Dev must expose the AWS-issued outbound issuer independently of GitHub OIDC."
   }
 
   assert {
