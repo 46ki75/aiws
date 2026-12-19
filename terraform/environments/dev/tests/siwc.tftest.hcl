@@ -27,7 +27,6 @@ mock_provider "aws" {
     override_during = plan
     defaults = {
       execution_arn = "arn:aws:execute-api:ap-northeast-1:741297776677:abc123/dev"
-      invoke_url    = "https://abc123.execute-api.ap-northeast-1.amazonaws.com/dev"
     }
   }
 
@@ -191,6 +190,7 @@ run "streaming_api" {
     environment             = "dev"
     siwc_green_arn          = "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc:green"
     public_endpoint_enabled = true
+    custom_domain_name      = "dev-aiws.ikuma.cloud"
     throttling              = { rate = 1, burst = 5 }
     usage_plan              = { daily_quota = 1000, clients = ["pi", "other"] }
   }
@@ -243,9 +243,13 @@ run "streaming_api" {
       aws_api_gateway_rest_api.proxy.endpoint_access_mode == "STRICT" &&
       !aws_api_gateway_rest_api.proxy.disable_execute_api_endpoint &&
       aws_api_gateway_stage.proxy.stage_name == "dev" &&
-      output.invoke_url == "https://abc123.execute-api.ap-northeast-1.amazonaws.com/dev"
+      one(aws_api_gateway_base_path_mapping.proxy).domain_name == "dev-aiws.ikuma.cloud" &&
+      one(aws_api_gateway_base_path_mapping.proxy).api_id == aws_api_gateway_rest_api.proxy.id &&
+      one(aws_api_gateway_base_path_mapping.proxy).stage_name == "dev" &&
+      one(aws_api_gateway_base_path_mapping.proxy).base_path == null &&
+      output.invoke_url == "https://dev-aiws.ikuma.cloud"
     )
-    error_message = "The enabled Regional REST API must expose the dev stage URL."
+    error_message = "Map the domain root to the Regional dev stage without replacing the existing stage URL."
   }
 
   assert {
@@ -354,19 +358,21 @@ run "disabled_endpoint" {
     environment             = "dev"
     siwc_green_arn          = "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc:green"
     public_endpoint_enabled = false
+    custom_domain_name      = "dev-aiws.ikuma.cloud"
     throttling              = { rate = 0.5, burst = 3 }
     usage_plan              = { daily_quota = 200, clients = ["pi"] }
   }
 
   assert {
     condition = (
-      aws_api_gateway_rest_api.proxy.disable_execute_api_endpoint && output.invoke_url == null &&
+      aws_api_gateway_rest_api.proxy.disable_execute_api_endpoint &&
+      length(aws_api_gateway_base_path_mapping.proxy) == 0 && output.invoke_url == null &&
       aws_api_gateway_usage_plan.proxy.quota_settings[0].limit == 200 &&
       keys(aws_api_gateway_api_key.client) == ["pi"] &&
       aws_api_gateway_method_settings.defaults.settings[0].throttling_rate_limit == 0.5 &&
       aws_api_gateway_method_settings.defaults.settings[0].throttling_burst_limit == 3
     )
-    error_message = "Keys, quotas and throttles must be configurable before enabling the execute-api endpoint."
+    error_message = "Configure keys, quotas and throttles without exposing the stage on either hostname."
   }
 }
 
@@ -385,6 +391,7 @@ run "github_create" {
     values = {
       parameters = { GitHubOidcProvider = "create" }
       outputs = {
+        ProxyDomainName        = "dev-aiws.ikuma.cloud"
         SiwcRoleBoundaryArn    = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary"
         TerraformDeployRoleArn = "arn:aws:iam::741297776677:role/aiws-dev-terraform"
       }
@@ -406,6 +413,7 @@ run "github_existing" {
     values = {
       parameters = { GitHubOidcProvider = "existing" }
       outputs = {
+        ProxyDomainName        = "dev-aiws.ikuma.cloud"
         SiwcRoleBoundaryArn    = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary"
         TerraformDeployRoleArn = "arn:aws:iam::741297776677:role/aiws-dev-terraform"
       }
@@ -427,6 +435,7 @@ run "github_disabled" {
     values = {
       parameters = { GitHubOidcProvider = "disabled" }
       outputs = {
+        ProxyDomainName        = "dev-aiws.ikuma.cloud"
         SiwcRoleBoundaryArn    = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary"
         TerraformDeployRoleArn = "arn:aws:iam::741297776677:role/aiws-dev-terraform"
       }

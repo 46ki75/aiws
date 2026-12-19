@@ -1,15 +1,15 @@
-# Bootstrap Terraform state and access
+# Bootstrap the proxy domain, Terraform state, and access
 
 Deploy [template.yaml](template.yaml) once per account in `ap-northeast-1`.
 CloudFormation rejects an environment/account mismatch before creating or
 updating resources. Each Terraform root restricts both the S3 backend and the
 AWS provider to the same account.
 
-| Environment | AWS account | Terraform root |
-| --- | --- | --- |
-| dev | `741297776677` | [dev](../terraform/environments/dev/) |
-| stg | `211307046118` | [stg](../terraform/environments/stg/) |
-| prod | `722285836028` | [prod](../terraform/environments/prod/) |
+| Environment | AWS account    | Terraform root                          | Proxy domain           |
+| ----------- | -------------- | --------------------------------------- | ---------------------- |
+| dev         | `741297776677` | [dev](../terraform/environments/dev/)   | `dev-aiws.ikuma.cloud` |
+| stg         | `211307046118` | [stg](../terraform/environments/stg/)   | `stg-aiws.ikuma.cloud` |
+| prod        | `722285836028` | [prod](../terraform/environments/prod/) | `aiws.ikuma.cloud`     |
 
 If dev already runs the two-credential Lambda, [upgrade it before updating
 the permissions boundary](../terraform/modules/siwc-lambda/DEPLOY.md#upgrade-from-two-client-credentials).
@@ -20,20 +20,22 @@ the [regional logging role](#api-gateway-logging) before deploying. Creating
 it also requires permission to update the API Gateway account and pass the
 role to API Gateway.
 
+Every stack provisions its environment's [proxy domain](#proxy-domains).
+Arrange DNS access before the first deployment or an update that adds the
+certificate. CloudFormation waits for DNS validation before it can finish.
+
 ```sh
 environment=dev  # dev, stg, or prod
-stack_name="aiws-$environment-bootstrap"
-export AWS_REGION=ap-northeast-1
 
 aws sts get-caller-identity --query Account --output text
 aws cloudformation deploy \
-  --stack-name "$stack_name" \
+  --stack-name "aiws-$environment-bootstrap" \
   --template-file bootstrap/template.yaml \
   --capabilities CAPABILITY_NAMED_IAM \
   --tags Project=aiws Environment="$environment" \
   --parameter-overrides Environment="$environment"
 
-aws cloudformation describe-stacks --stack-name "$stack_name" \
+aws cloudformation describe-stacks --stack-name "aiws-$environment-bootstrap" \
   --query 'Stacks[0].Outputs' --output yaml
 ```
 
@@ -66,10 +68,46 @@ aws apigateway get-account --region ap-northeast-1 --query cloudwatchRoleArn --o
 The stack retains a logging role it created on deletion because API Gateway
 [keeps the account setting](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-apigateway-account.html).
 
+## Proxy domains
+
+Bootstrap credentials must be able to request an ACM certificate, create
+[a Regional custom domain](https://docs.aws.amazon.com/apigateway/latest/developerguide/apigateway-regional-api-custom-domain-create.html)
+and, if needed, create API Gateway's service-linked role. The stack does not
+need access to the public `ikuma.cloud` zone.
+
+1. **While the stack is deploying**, open the pending certificate in ACM in
+   `ap-northeast-1` in the selected account. Have the zone owner publish the
+   [DNS validation CNAME](https://docs.aws.amazon.com/acm/latest/userguide/dns-validation.html)
+   exactly as shown. Keep the record for automatic renewal.
+2. After deployment, retrieve the proposed Route 53 A alias with the bootstrap
+   credentials. Check the hostname against the table above.
+
+   ```sh
+   change=$(aws cloudformation describe-stacks --stack-name "aiws-$environment-bootstrap" \
+     --query "Stacks[0].Outputs[?OutputKey=='ProxyDomainAliasChange'].OutputValue | [0]" --output text)
+   printf '%s\n' "$change"
+   ```
+
+3. With the zone owner's credentials, set `zone_id` to the **public ikuma.cloud
+   hosted zone ID**, not the alias target's hosted zone ID. Create the record:
+
+   ```sh
+   aws route53 change-resource-record-sets --hosted-zone-id "$zone_id" --change-batch "$change"
+   ```
+
+   The batch uses `CREATE`, not `UPSERT`. If a record exists, verify its target
+   instead of overwriting it.
+
+Bootstrap does not route requests to a stage. Only dev has a proxy API. Its
+Terraform role can manage base path mappings on the stack's domain, not DNS or
+certificates. Apply Terraform to map the domain when [enabling the dev endpoint](../terraform/modules/siwc-lambda/DEPLOY.md#enable-the-dev-endpoint).
+Staging and production remain unmapped until they have APIs.
+
 ## Run Terraform locally
 
-**Update the dev bootstrap stack first** for API keys, usage plans, logs and
-outbound identity federation. For a new dev installation, also follow
+**Update the dev bootstrap stack first.** Terraform requires the stack's
+`ProxyDomainName` output even when the endpoint is disabled. For a new dev
+installation, also follow
 [First deployment](../terraform/modules/siwc-lambda/DEPLOY.md#first-deployment).
 
 Each stack creates `aiws-<environment>-terraform` and exports its ARN as
@@ -180,6 +218,9 @@ Use the bootstrap credentials, not the Terraform role, to redeploy the template
 without changing `Environment`. Keep `create` while the stack manages the provider.
 When upgrading a state-only GitHub role, let existing role sessions expire before
 granting infrastructure access. New trust conditions govern new sessions only.
+
+Before deleting the stack, disable any public endpoint and apply Terraform to
+remove its domain mapping. Remove the DNS alias from `ikuma.cloud`.
 
 Update the boundary before expanding SIWC role permissions. Before deleting the
 stack or rolling back to a template without the boundary, remove the dependent

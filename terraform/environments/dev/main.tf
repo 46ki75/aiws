@@ -34,6 +34,7 @@ module "proxy_api" {
   environment             = "dev"
   siwc_green_arn          = module.siwc_lambda.alias_arns.green
   public_endpoint_enabled = false
+  custom_domain_name      = data.aws_cloudformation_stack.bootstrap.outputs["ProxyDomainName"]
   throttling              = { rate = 1, burst = 5 }
   usage_plan              = { daily_quota = 1000, clients = ["pi"] }
 }

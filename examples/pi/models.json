@@ -2,7 +2,7 @@
   "$schema": "https://pi.dev/schemas/models.schema.json",
   "providers": {
     "aiws-dev-siwc": {
-      "baseUrl": "https://6v68nohmqb.execute-api.ap-northeast-1.amazonaws.com/dev/siwc/api-key",
+      "baseUrl": "https://dev-aiws.ikuma.cloud/siwc/api-key",
       "api": "anthropic-messages",
       "apiKey": "$AIWS_GATEWAY_KEY",
       "compat": {

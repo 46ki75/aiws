@@ -1,5 +1,5 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Terraform state and a shared execution role for local and optional GitHub Actions access in one aiws account.
+Description: Proxy domain, Terraform state, and a shared execution role for local and optional GitHub Actions access in one aiws account.
 
 Parameters:
   Environment:
@@ -15,6 +15,12 @@ Parameters:
     AllowedValues: [disabled, create, existing]
     Default: disabled
     Description: Disable GitHub access, create the account's provider, or reuse its existing provider.
+
+Mappings:
+  ProxyDomains:
+    dev: {Name: dev-aiws.ikuma.cloud}
+    stg: {Name: stg-aiws.ikuma.cloud}
+    prod: {Name: aiws.ikuma.cloud}
 
 Rules:
   CheckAccount:
@@ -162,6 +168,23 @@ Resources:
     Properties:
       CloudWatchRoleArn: !GetAtt ApiGatewayCloudWatchRole.Arn
 
+  ProxyCertificate:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: !FindInMap [ProxyDomains, !Ref Environment, Name]
+      ValidationMethod: DNS
+
+  ProxyDomain:
+    Type: AWS::ApiGateway::DomainName
+    Properties:
+      DomainName: !FindInMap [ProxyDomains, !Ref Environment, Name]
+      RegionalCertificateArn: !Ref ProxyCertificate
+      EndpointConfiguration:
+        Types: [REGIONAL]
+      EndpointAccessMode: STRICT
+      SecurityPolicy: SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09
+      RoutingMode: BASE_PATH_MAPPING_ONLY
+
   TerraformResourceAccess:
     Type: AWS::IAM::ManagedPolicy
     Properties:
@@ -226,6 +249,12 @@ Resources:
               - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*restapis*'
               - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*apikeys*'
               - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*usageplans*'
+          - Sid: ManageProxyMappings
+            Effect: Allow
+            Action: [apigateway:GET, apigateway:POST, apigateway:PATCH, apigateway:DELETE]
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames/${ProxyDomain}/basepathmappings'
+              - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames/${ProxyDomain}/basepathmappings/*'
           - Sid: ReadAndTagSiwcRoles
             Effect: Allow
             Action:
@@ -321,6 +350,23 @@ Outputs:
     Value: !GetAtt TerraformDeployRole.Arn
   SiwcRoleBoundaryArn:
     Value: !Ref SiwcRoleBoundary
+  ProxyDomainName:
+    Value: !Ref ProxyDomain
+  ProxyDomainAliasChange:
+    Description: Route 53 change batch for the public ikuma.cloud hosted zone.
+    Value: !Sub |-
+      {"Changes": [{
+        "Action": "CREATE",
+        "ResourceRecordSet": {
+          "Name": "${ProxyDomain}",
+          "Type": "A",
+          "AliasTarget": {
+            "DNSName": "${ProxyDomain.RegionalDomainName}",
+            "HostedZoneId": "${ProxyDomain.RegionalHostedZoneId}",
+            "EvaluateTargetHealth": false
+          }
+        }
+      }]}
   BackendConfig:
     Description: Terraform S3 backend settings for the default workspace.
     Value: !Sub |-

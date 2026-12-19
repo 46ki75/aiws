@@ -16,6 +16,11 @@ variable "public_endpoint_enabled" {
   nullable = false
 }
 
+variable "custom_domain_name" {
+  type     = string
+  nullable = false
+}
+
 variable "throttling" {
   type     = object({ rate = number, burst = number })
   nullable = false
@@ -103,6 +108,15 @@ resource "aws_api_gateway_stage" "proxy" {
   }
 }
 
+resource "aws_api_gateway_base_path_mapping" "proxy" {
+  # Disabling execute-api alone does not block requests through a custom domain.
+  count = var.public_endpoint_enabled ? 1 : 0
+
+  domain_name = var.custom_domain_name
+  api_id      = aws_api_gateway_rest_api.proxy.id
+  stage_name  = aws_api_gateway_stage.proxy.stage_name
+}
+
 resource "aws_api_gateway_method_settings" "defaults" {
   rest_api_id = aws_api_gateway_rest_api.proxy.id
   stage_name  = aws_api_gateway_stage.proxy.stage_name
@@ -127,5 +141,5 @@ output "rest_api_id" {
 }
 
 output "invoke_url" {
-  value = var.public_endpoint_enabled ? aws_api_gateway_stage.proxy.invoke_url : null
+  value = var.public_endpoint_enabled ? "https://${aws_api_gateway_base_path_mapping.proxy[0].domain_name}" : null
 }

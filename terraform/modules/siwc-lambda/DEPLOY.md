@@ -21,8 +21,9 @@ execution role, and restore the client's Bearer header.
 ## First deployment
 
 Update the [dev bootstrap](../../../bootstrap/DEPLOY.md) in account `741297776677`,
-including the [regional logging role check](../../../bootstrap/DEPLOY.md#api-gateway-logging).
-Enable GitHub OIDC there to create the separate release role on the next
+including the [regional logging role check](../../../bootstrap/DEPLOY.md#api-gateway-logging)
+and [DNS setup for `dev-aiws.ikuma.cloud`](../../../bootstrap/DEPLOY.md#proxy-domains).
+Enable GitHub OIDC in the stack to create the separate release role on the next
 Terraform apply. Protect the `aiws-dev` GitHub environment with required reviewers
 and restrict deployments to `main`. Treat release approval as permission to run
 code with the Lambda execution role.
@@ -147,8 +148,13 @@ in the dev root, then review and apply the plan. The limit covers both aliases
 together. [Lambda requires 100 executions to remain unreserved](https://docs.aws.amazon.com/lambda/latest/dg/configuration-concurrency.html).
 
 To accept public requests, set `public_endpoint_enabled = true` in the dev root,
-then review and apply again. Test with a JSON array so a valid key reaches
-request validation without starting inference:
+then review and apply again. This enables the `execute-api` stage URL and maps
+the domain root to the same stage. `invoke_url` returns `https://dev-aiws.ikuma.cloud`
+without a `/dev` prefix. Setting the flag to `false` removes the mapping and
+disables the stage URL without deleting the domain or certificate.
+
+Test with a JSON array so a valid key reaches request validation without
+starting inference:
 
 ```sh
 url=$(terraform -chdir=terraform/environments/dev output -json proxy_api | jq -er .invoke_url)
@@ -167,9 +173,9 @@ Copy [the example models.json](../../../examples/pi/models.json) to
 `aiws-dev-siwc` entry into `providers`. Choose a model available to your
 ChatGPT account.
 
-Before sending credentials, verify that `baseUrl` is the [enabled dev stage
-URL](#enable-the-dev-endpoint) followed by `/siwc/api-key`. Pi's Anthropic
-Messages client appends `/v1/messages` itself.
+Before sending credentials, verify that `baseUrl` matches the [enabled dev
+`invoke_url`](#enable-the-dev-endpoint) followed by `/siwc/api-key`. Pi's
+Anthropic Messages client appends `/v1/messages` itself.
 
 Export [the gateway key](#client-keys-and-usage) as `AIWS_GATEWAY_KEY` in the
 shell that launches Pi. The Messages client sends `apiKey` as `X-API-Key`.
