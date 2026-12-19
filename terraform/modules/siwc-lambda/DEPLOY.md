@@ -15,18 +15,18 @@ Terraform apply. Protect the `aiws-dev` GitHub environment with required reviewe
 and restrict deployments to `main`. Treat release approval as permission to run
 code with the Lambda execution role.
 
-Use separate credentials with Parameter Store write access to create two
-`SecureString` parameters in `ap-northeast-1` using the default `aws/ssm` key.
-Do not pass their values to Terraform or GitHub Actions.
+Install the local tools from the repository root:
 
-| Name | Value |
-| --- | --- |
-| `aiws-dev-siwc-proxy-token` | A distinct random client API key, at least 32 printable ASCII characters without spaces |
-| `aiws-dev-siwc-access-token` | The upstream OAuth access token, without the `Bearer ` prefix |
+```sh
+mise install
+rustup toolchain install --no-self-update
+```
 
-This is manual-token mode: there is no automatic refresh or conversation history.
-Lambda loads both values at cold start. Updating a parameter does not invalidate
-warm instances. A rollback restores code and versioned configuration, not secrets.
+With credentials that can write to Parameter Store, create
+`aiws-dev-siwc-proxy-token` in `ap-northeast-1` as a `SecureString` using the
+default `aws/ssm` key. Use a separate random Bearer token of at least 32
+printable ASCII characters without spaces. [Sign in with ChatGPT](#sign-in-with-chatgpt)
+to set the upstream token. Never pass either value to Terraform or GitHub Actions.
 
 Dev uses shared concurrency while the quota request is pending. Select the
 [shared Terraform role](../../../bootstrap/DEPLOY.md#run-terraform-locally) and
@@ -36,8 +36,6 @@ run these commands from the repository root. Verify that the ARN identifies
 ```sh
 export AWS_REGION=ap-northeast-1
 aws sts get-caller-identity --query Arn --output text
-mise install
-rustup toolchain install --no-self-update
 mise run --silent check
 mise run --silent rust:build:lambda
 terraform -chdir=terraform/environments/dev init -lockfile=readonly
@@ -47,6 +45,26 @@ terraform -chdir=terraform/environments/dev plan
 After reviewing the plan, run `terraform -chdir=terraform/environments/dev apply`.
 Check `terraform -chdir=terraform/environments/dev output siwc_lambda` for both
 alias ARNs and a non-null `release_role_arn` before using GitHub Actions.
+
+## Sign in with ChatGPT
+
+Use AWS CLI v2 with dev credentials that allow `ssm:PutParameter`, not the
+Terraform role. Export `AIWS_SIWC_HOST_ID` in your shell profile. If this host
+has no ID yet, run `python -m uuid` once and reuse the resulting UUIDv4.
+The task does not load `.env`.
+
+```sh
+mise run --silent siwc:login:dev
+```
+
+The task checks the dev account before opening your browser. Grant ChatGPT
+plan access. The task writes only the access token to `aiws-dev-siwc-access-token`
+as a `SecureString` in `ap-northeast-1`, replacing the previous value. It does
+not change the proxy token, gateway keys, or deployed Lambda versions.
+
+Repeat the task when the access token expires. There is no automatic refresh or
+conversation history yet. Lambda loads both tokens at cold start; warm instances
+keep their previous values. Rolling back a release does not roll back secrets.
 
 ## Client keys and usage
 

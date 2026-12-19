@@ -22,6 +22,11 @@ terraform = "1.17.3"
 uv = "0.14.0"
 zig = "0.17.1"
 
+[tasks."siwc:login:dev"]
+description = "Sign in with ChatGPT and overwrite the dev SIWC access token in SSM"
+raw = true
+run = "python scripts/login_siwc.py"
+
 [tasks."rust:build:lambda"]
 description = "Package aiws-siwc-lambda for ARM64 Lambda without deploying"
 run = "cargo lambda build --locked --release --arm64 --bin aiws-siwc-lambda --output-format zip"
