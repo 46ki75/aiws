@@ -75,8 +75,9 @@ def smoke_test(client, function, candidate):
 def release(client, function, *, package=None, rollback=None):
     if (package is None) == (rollback is None):
         raise ValueError("Specify either a package or a rollback version")
-    green = client.get_alias(FunctionName=function, Name="green")
-    blue = client.get_alias(FunctionName=function, Name="blue")
+    # Lambda authorizes FunctionName, not Name, against the alias ARNs in IAM.
+    green = client.get_alias(FunctionName=f"{function}:green", Name="green")
+    blue = client.get_alias(FunctionName=f"{function}:blue", Name="blue")
     for alias in (green, blue):
         if alias.get("RoutingConfig", {}).get("AdditionalVersionWeights"):
             raise RuntimeError("Refusing to change a weighted alias")
@@ -91,7 +92,7 @@ def release(client, function, *, package=None, rollback=None):
 
     def move(alias):
         client.update_alias(
-            FunctionName=function,
+            FunctionName=alias["AliasArn"],
             Name=alias["Name"],
             FunctionVersion=candidate,
             RevisionId=alias["RevisionId"],

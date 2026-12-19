@@ -21,7 +21,9 @@ class ReleaseTest(unittest.TestCase):
         self.enterContext(patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(self.summary)))
         self.enterContext(redirect_stdout(io.StringIO()))
         self.client = Mock()
+        self.function_arn = "arn:aws:lambda:ap-northeast-1:741297776677:function:siwc"
         self.client.get_alias.side_effect = lambda Name, **_: {
+            "AliasArn": f"{self.function_arn}:{Name}",
             "Name": Name,
             "FunctionVersion": "12",
             "RevisionId": f"{Name}-rev",
@@ -54,10 +56,14 @@ class ReleaseTest(unittest.TestCase):
             FunctionName="siwc", RevisionId="function-rev", ZipFile=b"zip", Publish=True
         )
         self.assertEqual(
+            self.client.get_alias.call_args_list,
+            [call(FunctionName=f"siwc:{color}", Name=color) for color in ("green", "blue")],
+        )
+        self.assertEqual(
             self.client.update_alias.call_args_list,
             [
                 call(
-                    FunctionName="siwc",
+                    FunctionName=f"{self.function_arn}:{color}",
                     Name=color,
                     FunctionVersion="13",
                     RevisionId=f"{color}-rev",
