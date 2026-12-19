@@ -53,9 +53,9 @@ resource "aws_api_gateway_method" "siwc" {
   resource_id = each.value.id
   http_method = "POST"
 
-  # The proxy validates Bearer tokens and the Messages x-api-key header itself.
+  # API Gateway meters X-API-Key; the proxy authenticates the separate Bearer token.
   authorization    = "NONE"
-  api_key_required = false
+  api_key_required = true
 }
 
 resource "aws_api_gateway_integration" "siwc" {

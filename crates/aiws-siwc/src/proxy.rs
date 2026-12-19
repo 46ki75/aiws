@@ -261,17 +261,11 @@ async fn authorize_client(
 }
 
 fn missing_proxy_key(messages: bool) -> Response {
+    let message = "Provide the configured proxy API key as a bearer token";
     let mut response = if messages {
-        messages::error(
-            StatusCode::UNAUTHORIZED,
-            "Provide the configured proxy API key in x-api-key or as a bearer token",
-        )
+        messages::error(StatusCode::UNAUTHORIZED, message)
     } else {
-        api_error(
-            StatusCode::UNAUTHORIZED,
-            "authentication_error",
-            "Provide the configured proxy API key as a bearer token",
-        )
+        api_error(StatusCode::UNAUTHORIZED, "authentication_error", message)
     };
     response.headers_mut().insert(
         header::WWW_AUTHENTICATE,

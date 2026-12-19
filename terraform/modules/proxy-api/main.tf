@@ -35,6 +35,7 @@ locals {
 
 resource "aws_api_gateway_rest_api" "proxy" {
   name                         = "aiws-${var.environment}-proxy"
+  api_key_source               = "HEADER"
   disable_execute_api_endpoint = !var.public_endpoint_enabled
   security_policy              = "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09"
   endpoint_access_mode         = "STRICT"
@@ -51,6 +52,7 @@ resource "aws_api_gateway_deployment" "proxy" {
   # Deploy changes to the REST snapshot, not stage throttles or alias promotions.
   triggers = {
     endpoint = sha256(jsonencode([
+      aws_api_gateway_rest_api.proxy.api_key_source,
       aws_api_gateway_rest_api.proxy.disable_execute_api_endpoint,
       aws_api_gateway_rest_api.proxy.security_policy,
       aws_api_gateway_rest_api.proxy.endpoint_access_mode,
@@ -73,11 +75,32 @@ resource "aws_api_gateway_deployment" "proxy" {
   }
 }
 
+resource "aws_cloudwatch_log_group" "access" {
+  name              = "/aws/apigateway/${aws_api_gateway_rest_api.proxy.name}"
+  retention_in_days = 7
+  log_group_class   = "STANDARD"
+  tags              = local.tags
+}
+
 resource "aws_api_gateway_stage" "proxy" {
   rest_api_id   = aws_api_gateway_rest_api.proxy.id
   deployment_id = aws_api_gateway_deployment.proxy.id
   stage_name    = var.environment
   tags          = local.tags
+
+  access_log_settings {
+    destination_arn = aws_cloudwatch_log_group.access.arn
+    format = jsonencode({
+      requestId         = "$context.requestId"
+      extendedRequestId = "$context.extendedRequestId"
+      apiKeyId          = "$context.identity.apiKeyId"
+      httpMethod        = "$context.httpMethod"
+      resourcePath      = "$context.resourcePath"
+      status            = "$context.status"
+      responseType      = "$context.error.responseType"
+      latencyMs         = "$context.responseLatency"
+    })
+  }
 }
 
 resource "aws_api_gateway_method_settings" "defaults" {
@@ -89,9 +112,14 @@ resource "aws_api_gateway_method_settings" "defaults" {
     throttling_rate_limit  = var.throttling.rate
     throttling_burst_limit = var.throttling.burst
     caching_enabled        = false
+    logging_level          = "OFF"
     data_trace_enabled     = false
     metrics_enabled        = false
   }
+}
+
+output "access_log_group_name" {
+  value = aws_cloudwatch_log_group.access.name
 }
 
 output "rest_api_id" {

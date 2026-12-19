@@ -11,8 +11,11 @@ AWS provider to the same account.
 | stg | `211307046118` | [stg](../terraform/environments/stg/) |
 | prod | `722285836028` | [prod](../terraform/environments/prod/) |
 
-Run from the repository root with credentials that can manage the stack, S3
-bucket, and IAM resources in the selected account.
+Run from the repository root with bootstrap credentials that can manage the
+stack, S3 bucket, and IAM resources in the selected account. For dev, check
+the [regional logging role](#api-gateway-logging) before deploying. Creating
+it also requires permission to update the API Gateway account and pass the
+role to API Gateway.
 
 ```sh
 environment=dev  # dev, stg, or prod
@@ -40,10 +43,30 @@ To validate all three roots without connecting to S3, review [mise.toml](../mise
 run `mise trust` if needed, then run `mise install terraform` and
 `mise run --silent terraform:validate`.
 
+## API Gateway logging
+
+Dev needs a [CloudWatch Logs role](https://docs.aws.amazon.com/apigateway/latest/developerguide/set-up-logging.html)
+shared by **all REST APIs in the account and Region**. Check with bootstrap
+credentials, not the Terraform role:
+
+```sh
+aws apigateway get-account --region ap-northeast-1 --query cloudwatchRoleArn --output text
+```
+
+- If the command succeeds and returns `None`, append `ApiGatewayLogsRole=create`
+  to `--parameter-overrides` above. This creates `aiws-dev-apigateway-logs` and
+  registers it with API Gateway. Keep `create` while this stack manages it.
+- If a role is already configured outside this stack, leave `ApiGatewayLogsRole`
+  at its default `unmanaged` and verify that the role can write to
+  `/aws/apigateway/aiws-dev-proxy`. Do not overwrite an existing regional role.
+
+The stack retains a logging role it created on deletion because API Gateway
+[keeps the account setting](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-apigateway-account.html).
+
 ## Run Terraform locally
 
-**Update existing bootstrap stacks first.** Dev plans require the new
-`SiwcRoleBoundaryArn` output. For a new dev installation, also follow
+**Update the dev bootstrap stack first** for the API key, usage plan and log
+group permissions. For a new dev installation, also follow
 [First deployment](../terraform/modules/siwc-lambda/DEPLOY.md#first-deployment).
 
 Each stack creates `aiws-<environment>-terraform` and exports its ARN as
@@ -80,17 +103,15 @@ terraform -chdir=terraform/environments/dev init -lockfile=readonly
 terraform -chdir=terraform/environments/dev plan
 ```
 
-If both dev SIWC roles predate the boundary, expect two in-place boundary
-updates. Consolidating Terraform access alone requires no Terraform resource
-changes. Review and apply any expected changes, then plan again to confirm
-no changes.
+Review and apply the expected changes, then plan again to confirm no changes.
 
 The role has state and lock access, read access to this stack, and management
 access to the SSM sharing setting, application storage, Lambda functions and log
-groups, and all REST APIs in the Region. Treat it as trusted with application
-data and secrets: it can change Lambda code. It can manage only the two SIWC
-roles and pass only the execution role to Lambda. It cannot update the bootstrap
-stack, change its own permissions, or remove the SIWC [permissions boundary](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html).
+groups, and all REST APIs, API keys and usage plans in the Region. Treat it as
+trusted with application data and secrets: it can read gateway keys and change
+Lambda code. It can manage only the two SIWC roles and pass only the execution
+role to Lambda. It cannot update the bootstrap stack, change its own permissions,
+or remove the SIWC [permissions boundary](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html).
 
 ## Optional GitHub Actions access
 

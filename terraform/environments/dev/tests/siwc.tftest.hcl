@@ -9,6 +9,11 @@ mock_provider "aws" {
     defaults        = { region = "ap-northeast-1" }
   }
 
+  mock_resource "aws_api_gateway_rest_api" {
+    override_during = plan
+    defaults        = { id = "abc123" }
+  }
+
   mock_resource "aws_api_gateway_resource" {
     override_during = plan
   }
@@ -168,6 +173,31 @@ run "streaming_api" {
     siwc_green_arn          = "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc:green"
     public_endpoint_enabled = true
     throttling              = { rate = 1, burst = 5 }
+    usage_plan              = { daily_quota = 1000, clients = ["pi", "other"] }
+  }
+
+  override_resource {
+    target          = aws_cloudwatch_log_group.access
+    override_during = plan
+    values          = { arn = "arn:aws:logs:ap-northeast-1:741297776677:log-group:/aws/apigateway/aiws-dev-proxy" }
+  }
+
+  override_resource {
+    target          = aws_api_gateway_usage_plan.proxy
+    override_during = plan
+    values          = { id = "plan123" }
+  }
+
+  override_resource {
+    target          = aws_api_gateway_api_key.client["pi"]
+    override_during = plan
+    values          = { id = "pi123" }
+  }
+
+  override_resource {
+    target          = aws_api_gateway_api_key.client["other"]
+    override_during = plan
+    values          = { id = "other123" }
   }
 
   override_resource {
@@ -205,10 +235,50 @@ run "streaming_api" {
       aws_api_gateway_method_settings.defaults.stage_name == "dev" &&
       aws_api_gateway_method_settings.defaults.settings[0].throttling_rate_limit == 1 &&
       aws_api_gateway_method_settings.defaults.settings[0].throttling_burst_limit == 5 &&
+      !aws_api_gateway_method_settings.defaults.settings[0].metrics_enabled &&
+      aws_api_gateway_method_settings.defaults.settings[0].logging_level == "OFF" &&
       !aws_api_gateway_method_settings.defaults.settings[0].data_trace_enabled &&
       !aws_api_gateway_method_settings.defaults.settings[0].caching_enabled
     )
     error_message = "Each method must inherit the throttle without logging or caching conversation data."
+  }
+
+  assert {
+    condition = (
+      aws_api_gateway_rest_api.proxy.api_key_source == "HEADER" &&
+      one(aws_api_gateway_usage_plan.proxy.api_stages).api_id == aws_api_gateway_rest_api.proxy.id &&
+      one(aws_api_gateway_usage_plan.proxy.api_stages).stage == "dev" &&
+      aws_api_gateway_usage_plan.proxy.quota_settings[0].period == "DAY" &&
+      aws_api_gateway_usage_plan.proxy.quota_settings[0].limit == 1000 &&
+      output.usage_plan_id == "plan123" &&
+      output.api_key_ids == tomap({ pi = "pi123", other = "other123" }) &&
+      toset(keys(aws_api_gateway_usage_plan_key.client)) == var.usage_plan.clients &&
+      alltrue([for client, binding in aws_api_gateway_usage_plan_key.client :
+        aws_api_gateway_api_key.client[client].enabled &&
+        binding.key_type == "API_KEY" && binding.key_id == output.api_key_ids[client] &&
+        binding.usage_plan_id == output.usage_plan_id
+      ])
+    )
+    error_message = "Each client needs its own header key on the same stage and daily quota plan."
+  }
+
+  assert {
+    condition = (
+      aws_cloudwatch_log_group.access.retention_in_days == 7 &&
+      output.access_log_group_name == "/aws/apigateway/aiws-dev-proxy" &&
+      aws_api_gateway_stage.proxy.access_log_settings[0].destination_arn == aws_cloudwatch_log_group.access.arn &&
+      jsondecode(aws_api_gateway_stage.proxy.access_log_settings[0].format) == {
+        requestId         = "$context.requestId"
+        extendedRequestId = "$context.extendedRequestId"
+        apiKeyId          = "$context.identity.apiKeyId"
+        httpMethod        = "$context.httpMethod"
+        resourcePath      = "$context.resourcePath"
+        status            = "$context.status"
+        responseType      = "$context.error.responseType"
+        latencyMs         = "$context.responseLatency"
+      }
+    )
+    error_message = "Keep seven days of structured access metadata without credentials or request bodies."
   }
 
   assert {
@@ -230,7 +300,7 @@ run "streaming_api" {
 
   assert {
     condition = alltrue([for key, method in aws_api_gateway_method.siwc :
-      method.http_method == "POST" && method.authorization == "NONE" && !method.api_key_required &&
+      method.http_method == "POST" && method.authorization == "NONE" && method.api_key_required &&
       method.resource_id == aws_api_gateway_resource.endpoint[key].id &&
       aws_api_gateway_integration.siwc[key].resource_id == method.resource_id &&
       aws_api_gateway_integration.siwc[key].type == "AWS_PROXY" &&
@@ -239,7 +309,7 @@ run "streaming_api" {
       aws_api_gateway_integration.siwc[key].timeout_milliseconds == 900000 &&
       aws_api_gateway_integration.siwc[key].uri == "arn:aws:apigateway:ap-northeast-1:lambda:path/2021-11-15/functions/${var.siwc_green_arn}/response-streaming-invocations"
     ])
-    error_message = "POST requests must stream from green and leave API key validation to the proxy."
+    error_message = "All POST routes must require the gateway key and stream from green."
   }
 
   assert {
@@ -266,15 +336,18 @@ run "disabled_endpoint" {
     siwc_green_arn          = "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc:green"
     public_endpoint_enabled = false
     throttling              = { rate = 0.5, burst = 3 }
+    usage_plan              = { daily_quota = 200, clients = ["pi"] }
   }
 
   assert {
     condition = (
       aws_api_gateway_rest_api.proxy.disable_execute_api_endpoint && output.invoke_url == null &&
+      aws_api_gateway_usage_plan.proxy.quota_settings[0].limit == 200 &&
+      keys(aws_api_gateway_api_key.client) == ["pi"] &&
       aws_api_gateway_method_settings.defaults.settings[0].throttling_rate_limit == 0.5 &&
       aws_api_gateway_method_settings.defaults.settings[0].throttling_burst_limit == 3
     )
-    error_message = "Throttles must be configurable before enabling the execute-api endpoint."
+    error_message = "Keys, quotas and throttles must be configurable before enabling the execute-api endpoint."
   }
 }
 

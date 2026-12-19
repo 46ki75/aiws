@@ -11,7 +11,12 @@ use lambda_http::{Request, RequestExt, request::RequestContext, tower::ServiceEx
 mod tests;
 
 pub(super) async fn handle(router: Router, mut request: Request) -> Result<Response, Infallible> {
-    let Some(RequestContext::ApiGatewayV1(context)) = request.request_context_ref() else {
+    // Both the REST context and the header can contain the gateway's metering key.
+    // Messages would otherwise authenticate that key instead of the Bearer token.
+    request.headers_mut().remove("x-api-key");
+    let Some(RequestContext::ApiGatewayV1(context)) =
+        request.extensions_mut().remove::<RequestContext>()
+    else {
         return Ok(StatusCode::BAD_REQUEST.into_response());
     };
     if let Some(ip) = context

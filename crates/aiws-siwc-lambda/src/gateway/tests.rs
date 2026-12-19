@@ -14,11 +14,14 @@ fn event(path: &str, source_ip: Option<&str>) -> Result<LambdaRequest> {
         "httpMethod": "POST",
         "headers": {
             "authorization": "Bearer synthetic-key",
+            "content-type": "application/json",
+            "X-API-Key": "synthetic-gateway-key",
             "x-forwarded-for": "192.0.2.1"
         },
         "queryStringParameters": {"beta": "true"},
         "requestContext": {
-            "stage": "dev", "httpMethod": "POST", "identity": {"sourceIp": source_ip}
+            "stage": "dev", "httpMethod": "POST",
+            "identity": {"sourceIp": source_ip, "apiKey": "synthetic-gateway-key", "apiKeyId": "pi"}
         },
         "isBase64Encoded": true,
         "body": "e30="
@@ -32,6 +35,8 @@ async fn streams_the_first_event_before_the_response_finishes() -> Result<()> {
         "/v1/responses",
         post(|request: AxumRequest| async move {
             assert_eq!(request.uri(), "/v1/responses?beta=true");
+            assert!(!request.headers().contains_key("x-api-key"));
+            assert!(request.request_context_ref().is_none());
             assert_eq!(
                 request.headers()[header::AUTHORIZATION],
                 "Bearer synthetic-key"
@@ -91,6 +96,29 @@ async fn never_uses_forwarded_headers_as_the_client_address() -> Result<()> {
             StatusCode::NO_CONTENT
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn messages_authenticates_the_bearer_token_not_the_gateway_key() -> Result<()> {
+    let token = "synthetic-proxy-key-0123456789abcdef";
+    let proxy = aiws_siwc::InferenceProxy::from_tokens(token.into(), "upstream")?;
+    let mut request: Request = event("/siwc/api-key/v1/messages", None)?.into();
+    request
+        .headers_mut()
+        .insert(header::AUTHORIZATION, format!("Bearer {token}").parse()?);
+    // An invalid body stops the authenticated request before upstream inference.
+    *request.body_mut() = lambda_http::Body::Text("[]".into());
+    let response = handle(proxy.router(), request).await?;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+
+    let mut request: Request = event("/siwc/api-key/v1/messages", None)?.into();
+    request.headers_mut().remove(header::AUTHORIZATION);
+    request.headers_mut().insert("x-api-key", token.parse()?);
+    let response = handle(proxy.router(), request).await?;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+    assert!(!std::str::from_utf8(&body)?.contains("x-api-key"));
     Ok(())
 }
 

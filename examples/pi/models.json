@@ -1,0 +1,35 @@
+{
+  "$schema": "https://pi.dev/schemas/models.schema.json",
+  "providers": {
+    "aiws-dev-siwc": {
+      "baseUrl": "https://6v68nohmqb.execute-api.ap-northeast-1.amazonaws.com/dev/siwc/api-key",
+      "api": "anthropic-messages",
+      "apiKey": "$AIWS_SIWC_PROXY_TOKEN",
+      "authHeader": true,
+      "headers": {
+        "x-api-key": "$AIWS_GATEWAY_KEY"
+      },
+      "compat": {
+        "forceAdaptiveThinking": true,
+        "supportsTemperature": false,
+        "supportsMessageThreads": false
+      },
+      "models": [
+        {
+          "id": "gpt-6.3-astra",
+          "name": "GPT-6.3 Astra",
+          "reasoning": true,
+          "thinkingLevelMap": {
+            "off": null,
+            "minimal": null,
+            "xhigh": "xhigh",
+            "max": "max"
+          },
+          "input": ["text", "image"],
+          "contextWindow": 272000,
+          "maxTokens": 128000
+        }
+      ]
+    }
+  }
+}

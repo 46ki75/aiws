@@ -5,6 +5,11 @@ Parameters:
   Environment:
     Type: String
     AllowedValues: [dev, stg, prod]
+  ApiGatewayLogsRole:
+    Type: String
+    AllowedValues: [unmanaged, create]
+    Default: unmanaged
+    Description: Leave the regional API Gateway logging role unchanged, or create and register one.
   GitHubOidcProvider:
     Type: String
     AllowedValues: [disabled, create, existing]
@@ -27,6 +32,7 @@ Rules:
         AssertDescription: The deployment account must match the selected environment.
 
 Conditions:
+  CreateApiGatewayLogsRole: !Equals [!Ref ApiGatewayLogsRole, create]
   EnableGitHub: !Not [!Equals [!Ref GitHubOidcProvider, disabled]]
   CreateProvider: !Equals [!Ref GitHubOidcProvider, create]
 
@@ -132,6 +138,30 @@ Resources:
               ArnEquals:
                 aws:PrincipalArn: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-siwc-release'
 
+  ApiGatewayCloudWatchRole:
+    Type: AWS::IAM::Role
+    Condition: CreateApiGatewayLogsRole
+    # Deleting AWS::ApiGateway::Account does not clear the regional role ARN.
+    DeletionPolicy: RetainExceptOnCreate
+    UpdateReplacePolicy: Retain
+    Properties:
+      RoleName: !Sub 'aiws-${Environment}-apigateway-logs'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: apigateway.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs'
+
+  ApiGatewayAccount:
+    Type: AWS::ApiGateway::Account
+    Condition: CreateApiGatewayLogsRole
+    Properties:
+      CloudWatchRoleArn: !GetAtt ApiGatewayCloudWatchRole.Arn
+
   TerraformResourceAccess:
     Type: AWS::IAM::ManagedPolicy
     Properties:
@@ -164,7 +194,9 @@ Resources:
           - Sid: ManageLogGroups
             Effect: Allow
             Action: 'logs:*'
-            Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/aiws-${Environment}-*'
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/aiws-${Environment}-*'
+              - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/apigateway/aiws-${Environment}-*'
           - Sid: ReadRegionalSettings
             Effect: Allow
             Action: [logs:DescribeLogGroups, lambda:GetAccountSettings]
@@ -178,7 +210,13 @@ Resources:
             Resource:
               - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/restapis'
               - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/restapis/*'
+              - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/apikeys'
+              - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/apikeys/*'
+              - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/usageplans'
+              - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/usageplans/*'
               - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*restapis*'
+              - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*apikeys*'
+              - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*usageplans*'
           - Sid: ReadAndTagSiwcRoles
             Effect: Allow
             Action:
