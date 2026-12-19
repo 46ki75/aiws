@@ -1,13 +1,12 @@
-# Release SIWC in dev
+# Release SIWC
 
-Terraform creates `aiws-dev-siwc` and points `blue` and `green` at its first
+Terraform creates `aiws-<environment>-siwc` and points `blue` and `green` at its first
 published version. After that, [Release SIWC](../../../.github/workflows/release-siwc.yml)
 controls code deployment and alias targets. `blue` is for testing; `green` is the
 live target. The [Regional REST API](../proxy-api/) invokes only `green`.
-The dev root maps the stage to `https://dev-aiws.ikuma.cloud` only. Set
-`public_endpoint_enabled = false` in the [dev root](../../environments/dev/main.tf)
-before a first deployment or migration, then [enable access](#enable-the-dev-endpoint)
-after verification.
+Only dev currently enables its domain mapping. Keep `public_endpoint_enabled = false`
+in the [selected root](../../environments/) for a first deployment or migration,
+then [enable access](#enable-the-endpoint) after verification.
 
 ## Upgrade from two client credentials
 
@@ -23,7 +22,7 @@ execution role, and restore the client's Bearer header.
 ## Add JWT routes to an existing API
 
 Keep public access disabled. [Release the dual-route Lambda](#deploy-or-roll-back)
-to `green` before applying the dev Terraform plan. Check that the [OpenAPI
+to `green` before applying the Terraform plan. Check that the [OpenAPI
 definition](../proxy-api/siwc.tf) includes every intended route: the import
 **overwrites** the REST API definition. The [migration](../proxy-api/migration.tf)
 removes the old route resources from Terraform state without deleting them
@@ -33,13 +32,14 @@ not be replaced.
 
 ## First deployment
 
-[Bootstrap Terraform](../../../bootstrap/DEPLOY.md) in account `741297776677`.
-Before applying Terraform, [check the regional logging role](../../../bootstrap/DEPLOY.md#api-gateway-logging)
-and arrange [DNS validation for `dev-aiws.ikuma.cloud`](../../../bootstrap/DEPLOY.md#proxy-domains).
-Enable GitHub OIDC in the stack to create the separate release role on the next
-Terraform apply. Protect the `aiws-dev` GitHub environment with required reviewers
-and restrict deployments to `main`. Treat release approval as permission to run
-code with the Lambda execution role.
+[Bootstrap Terraform](../../../bootstrap/DEPLOY.md) in the target account.
+Check [regional logging](../../../bootstrap/DEPLOY.md#api-gateway-logging),
+[DNS validation](../../../bootstrap/DEPLOY.md#proxy-domains),
+[account-wide JWT issuance](../account-baseline/DEPLOY.md#check-the-account) and
+[regional concurrency](#enable-the-endpoint) before applying. Each root reserves
+20 Lambda executions. Enable GitHub OIDC in the stack so Terraform can create
+the separate release role. Require approval in `aiws-<environment>` and restrict
+deployments to `main`. Approval allows running code with the Lambda execution role.
 
 Install the local tools from the repository root:
 
@@ -51,38 +51,38 @@ rustup toolchain install --no-self-update
 [Sign in with ChatGPT](#sign-in-with-chatgpt) to set the upstream access token.
 Never pass it to Terraform, GitHub Actions, or inference clients.
 
-Dev reserves 20 Lambda executions. Before the first reservation, check the
-[regional concurrency limit](#enable-the-dev-endpoint). Select the
-[shared Terraform role](../../../bootstrap/DEPLOY.md#run-terraform-locally) and
-run these commands from the repository root. Verify that the ARN identifies
-`assumed-role/aiws-dev-terraform/` in the dev account.
+For `stg` and `prod`, use [Terraform on GitHub Actions](../../../bootstrap/DEPLOY.md#terraform-on-github-actions-stg-and-prod)
+or run locally. For local deployment, select the matching [Terraform role](../../../bootstrap/DEPLOY.md#run-terraform-locally).
+Verify the caller is `assumed-role/aiws-<environment>-terraform/` in the target account.
 
 ```sh
+environment=dev  # dev, stg, or prod
+root="terraform/environments/$environment"
 export AWS_REGION=ap-northeast-1
 aws sts get-caller-identity --query Arn --output text
 mise run --silent check
 mise run --silent rust:build:lambda
-terraform -chdir=terraform/environments/dev init -lockfile=readonly
-terraform -chdir=terraform/environments/dev plan
+terraform -chdir="$root" init -lockfile=readonly
+terraform -chdir="$root" plan
 ```
 
-After reviewing the plan, run `terraform -chdir=terraform/environments/dev apply`.
-Check `terraform -chdir=terraform/environments/dev output siwc_lambda` for both
-alias ARNs and a non-null `release_role_arn` before using GitHub Actions.
+After reviewing the plan, run `terraform -chdir="$root" apply`.
+Check `terraform -chdir="$root" output siwc_lambda` for both
+alias ARNs and a non-null `release_role_arn` before running Release SIWC.
 
 ## Sign in with ChatGPT
 
-Use AWS CLI v2 with dev credentials that allow `ssm:PutParameter`, not the
+Use AWS CLI v2 with target-account credentials that allow `ssm:PutParameter`, not the
 Terraform role. Export `AIWS_SIWC_HOST_ID` in your shell profile. If this host
 has no ID yet, run `python -m uuid` once and reuse the resulting UUIDv4.
 The task does not load `.env`.
 
 ```sh
-mise run --silent siwc:login:dev
+mise run --silent siwc:login stg  # dev, stg, or prod
 ```
 
-The task checks the dev account before opening your browser. Grant ChatGPT
-plan access. The task writes only the access token to `aiws-dev-siwc-access-token`
+The task checks the selected AWS account before opening your browser. Grant ChatGPT
+plan access. The task writes only the access token to `aiws-<environment>-siwc-access-token`
 as a `SecureString` in `ap-northeast-1` using the default `aws/ssm` key. It
 replaces the previous value without changing gateway keys or Lambda versions.
 
@@ -97,11 +97,11 @@ and `/v1/chat/completions`. Choose one credential per request:
 
 | Prefix | Header | API Gateway check |
 | --- | --- | --- |
-| `/siwc/jwt` | `Authorization: Bearer <JWT>` | [Native REST JWT authorizer](https://docs.aws.amazon.com/apigateway/latest/developerguide/rest-api-jwt-authorizer.html): dev issuer, RS256, dev origin as audience and exact `aiws-dev-jwt` role ARN as `sub` |
+| `/siwc/jwt` | `Authorization: Bearer <JWT>` | [Native REST JWT authorizer](https://docs.aws.amazon.com/apigateway/latest/developerguide/rest-api-jwt-authorizer.html): environment issuer, RS256, proxy origin as audience and exact `aiws-<environment>-jwt` role ARN as `sub` |
 | `/siwc/api-key` | `X-API-Key: <gateway key>` | Active key on the stage's usage plan |
 
 [Request a five-minute JWT](../account-baseline/DEPLOY.md#request-a-proxy-jwt)
-with the dev JWT role, not the Terraform role. JWT requests do not consume a
+with the target account's JWT role, not the Terraform role. JWT requests do not consume a
 key's daily quota. On both prefixes, the stage throttles each method at 1 request
 per second with a burst of 5, shared across clients.
 
@@ -112,7 +112,7 @@ permission can supply that context.
 
 ## Client keys and usage
 
-The [dev root](../../environments/dev/main.tf) lists client names under
+Each [environment root](../../environments/) lists client names under
 `usage_plan.clients`. Each gets a generated gateway key and a separate quota of
 1,000 requests per day across the three API-key routes.
 [These limits are best effort](https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-api-usage-plans.html),
@@ -128,7 +128,8 @@ but the generated values are stored in state. **Do not share raw plans.**
 AWS provider 6.75.0 can display the key when removing its usage plan association.
 
 ```sh
-api=$(terraform -chdir=terraform/environments/dev output -json proxy_api)
+environment=stg  # dev, stg, or prod
+api=$(terraform -chdir="terraform/environments/$environment" output -json proxy_api)
 AIWS_GATEWAY_KEY=$(aws apigateway get-api-key --region ap-northeast-1 \
   --api-key "$(jq -er .api_key_ids.pi <<<"$api")" --include-value --query value --output text)
 export AIWS_GATEWAY_KEY
@@ -151,7 +152,7 @@ aws apigateway get-usage --region ap-northeast-1 \
 ```
 
 For troubleshooting, run this CloudWatch Logs Insights query against
-`/aws/apigateway/aiws-dev-proxy` (seven-day retention):
+`/aws/apigateway/aiws-<environment>-proxy` (seven-day retention):
 
 ```text
 filter apiKeyId != "-"
@@ -162,14 +163,17 @@ filter apiKeyId != "-"
 The access log records key IDs, not key values, tokens, or bodies. Detailed
 method metrics and execution logging stay off.
 
-## Enable the dev endpoint
+## Enable the endpoint
 
-Before enabling public access, check the deployed methods and available concurrency:
+The following commands use the matching Terraform profile and root. Before
+enabling public access, check the deployed methods and available concurrency:
 
 ```sh
+environment=stg  # dev, stg, or prod
+root="terraform/environments/$environment"
 export AWS_REGION=ap-northeast-1
-id=$(terraform -chdir=terraform/environments/dev output -json proxy_api | jq -er .rest_api_id)
-deployment=$(aws apigateway get-stage --rest-api-id "$id" --stage-name dev --query deploymentId --output text)
+id=$(terraform -chdir="$root" output -json proxy_api | jq -er .rest_api_id)
+deployment=$(aws apigateway get-stage --rest-api-id "$id" --stage-name "$environment" --query deploymentId --output text)
 aws apigateway get-deployment --rest-api-id "$id" --deployment-id "$deployment" \
   --embed apisummary --query apiSummary --output json
 aws lambda get-account-settings --query AccountLimit.UnreservedConcurrentExecutions
@@ -183,8 +187,9 @@ Before reserving 20 executions across both aliases, confirm at least 120
 unreserved executions are available. [Lambda requires 100 executions to remain unreserved](https://docs.aws.amazon.com/lambda/latest/dg/configuration-concurrency.html).
 
 Once `green` supports both routes, set `public_endpoint_enabled = true` in the
-dev root, then review and apply the plan. The mapping serves the stage at
-`https://dev-aiws.ikuma.cloud` without a `/dev` prefix. Setting the flag to
+selected root and update the corresponding [mapping assertion](../../environments/dev/tests/siwc.tftest.hcl).
+Review and apply the plan. The mapping serves the stage at its custom domain
+without a stage prefix. Setting the flag to
 `false` removes the mapping without deleting the domain or certificate.
 The default `execute-api` endpoint stays disabled in both cases.
 
@@ -192,7 +197,7 @@ With a [gateway key](#client-keys-and-usage) and [fresh JWT](../account-baseline
 test with a JSON array to reach request validation without starting inference:
 
 ```sh
-url=$(terraform -chdir=terraform/environments/dev output -json proxy_api | jq -er .invoke_url)
+url=$(terraform -chdir="$root" output -json proxy_api | jq -er .invoke_url)
 curl -i --json '[]' "$url/siwc/api-key/v1/responses"
 printf 'X-API-Key: %s\n' "$AIWS_GATEWAY_KEY" | curl -i -H @- --json '[]' "$url/siwc/api-key/v1/responses"
 curl -i --json '[]' "$url/siwc/jwt/v1/responses"
@@ -207,7 +212,9 @@ JWT with the wrong subject gets `403`. With the matching credential, expect
 
 ## Configure Pi
 
-The [example models.json](../../../examples/pi/models.json) uses `/siwc/jwt`.
+The [example models.json](../../../examples/pi/models.json) uses dev's `/siwc/jwt`.
+For staging or production, change both the base URL and JWT audience to use
+the [matching domain](../../../bootstrap/DEPLOY.md) and select that account's JWT profile.
 [Request a fresh JWT](../account-baseline/DEPLOY.md#request-a-proxy-jwt), then
 run from the repository root with the raw token, not a usage-plan key:
 
@@ -248,16 +255,19 @@ update your checkout, and sign in to GitHub CLI with Actions write access:
 
 ```sh
 mise install gh
-mise run --silent siwc:deploy:dev
+mise run --silent siwc:deploy stg  # dev, stg, or prod
 ```
 
 The task checks for uncommitted release files and verifies that `HEAD` matches
 GitHub's `main`. It starts [Release SIWC](https://github.com/46ki75/aiws/actions/workflows/release-siwc.yml),
 which builds the remote commit, not a local ZIP. Check the run's commit, approve
-`aiws-dev` if required, and wait for `green` to be updated before applying
-Terraform. The task does not wait for the workflow or apply Terraform.
+the matching `aiws-<environment>` job, and wait for `green` to be updated
+before enabling the domain mapping. The task does not wait for the workflow
+or apply Terraform. The original `siwc:login:dev` and `siwc:deploy:dev` tasks
+still select dev.
 
-To deploy or roll back from GitHub, run **Actions → Release SIWC → Run workflow** on `main`:
+In GitHub, run **Actions → Release SIWC → Run workflow** on `main`, select
+`dev`, `stg` or `prod`, then choose the operation:
 
 - **deploy** builds and checks the selected commit, then publishes the ZIP.
 - **rollback** skips the build. Enter the previous green version number from the
@@ -272,6 +282,7 @@ version and [conditionally updates the alias](https://docs.aws.amazon.com/lambda
 If the update result is unclear, check the live target before retrying:
 
 ```sh
-aws lambda get-alias --region ap-northeast-1 --function-name aiws-dev-siwc \
+environment=stg  # dev, stg, or prod
+aws lambda get-alias --region ap-northeast-1 --function-name "aiws-$environment-siwc" \
   --name green --query FunctionVersion --output text
 ```

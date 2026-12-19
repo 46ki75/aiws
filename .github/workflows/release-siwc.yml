@@ -1,10 +1,17 @@
 name: Release SIWC
+run-name: Release SIWC · ${{ inputs.environment }} · ${{ inputs.operation }}
 
 on:
   workflow_dispatch:
     inputs:
+      environment:
+        description: Target environment
+        type: choice
+        options: [dev, stg, prod]
+        required: true
+        default: dev
       operation:
-        description: Dev release operation
+        description: Release operation
         type: choice
         options: [deploy, rollback]
         required: true
@@ -16,40 +23,25 @@ permissions:
   contents: read
 
 concurrency:
-  group: aiws-dev-siwc-release
+  group: aiws-${{ inputs.environment }}-siwc-release
   cancel-in-progress: false
 
 jobs:
   build:
     if: github.ref == 'refs/heads/main' && inputs.operation == 'deploy'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 30
-    steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: jdx/mise-action@v5.6.2
-        with:
-          version: "2026.12.9"
-          cache: false
-      - run: rustup toolchain install --no-self-update
-      - run: mise run check
-      - run: mise run rust:build:lambda
-      - uses: actions/upload-artifact@v7.0.2
-        with:
-          name: siwc-lambda
-          path: target/lambda/aiws-siwc-lambda/bootstrap.zip
-          if-no-files-found: error
-          retention-days: 1
+    uses: $/.github/workflows/build-siwc.yml
 
   release:
     needs: build
     if: >-
       !cancelled() && github.ref == 'refs/heads/main' &&
+      contains(fromJSON('["dev","stg","prod"]'), inputs.environment) &&
       (needs.build.result == 'success' || inputs.operation == 'rollback')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    environment: aiws-dev
+    environment: aiws-${{ inputs.environment }}
+    env:
+      TARGET: ${{ inputs.environment }}
     permissions:
       contents: read
       id-token: write
@@ -67,11 +59,13 @@ jobs:
         with:
           name: siwc-lambda
           path: deployment
+      - id: target
+        run: python scripts/aws_accounts.py "$TARGET" >> "$GITHUB_OUTPUT"
       - uses: aws-actions/configure-aws-credentials@v6.3.3
         with:
           aws-region: ap-northeast-1
-          allowed-account-ids: "741297776677"
-          role-to-assume: arn:aws:iam::741297776677:role/aiws-dev-siwc-release
+          allowed-account-ids: ${{ steps.target.outputs.account }}
+          role-to-assume: arn:aws:iam::${{ steps.target.outputs.account }}:role/aiws-${{ inputs.environment }}-siwc-release
           role-session-name: siwc-${{ github.run_id }}-${{ github.run_attempt }}
           role-duration-seconds: 900
       - name: Test blue and move green
@@ -84,4 +78,4 @@ jobs:
           else
             set -- --package deployment/bootstrap.zip
           fi
-          uv run --locked --no-python-downloads --script scripts/release_siwc.py aiws-dev-siwc "$@"
+          uv run --locked --no-python-downloads --script scripts/release_siwc.py "aiws-$TARGET-siwc" "$@"

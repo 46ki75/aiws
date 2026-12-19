@@ -1,23 +1,28 @@
-"""Sign in with ChatGPT and replace the dev Lambda's access token in SSM."""
+"""Sign in with ChatGPT and replace the selected Lambda's access token in SSM."""
 
+import argparse
 import json
 import os
 import re
 import subprocess
 
+from aws_accounts import ACCOUNTS
+
 AWS = ["aws", "--region", "ap-northeast-1", "--no-cli-pager"]
-ACCOUNT = "741297776677"
-PARAMETER = "aiws-dev-siwc-access-token"
 
 
-def login():
+def login(environment="dev"):
+    expected = ACCOUNTS[environment]
+    parameter = f"aiws-{environment}-siwc-access-token"
     if not os.environ.get("AIWS_SIWC_HOST_ID"):
         raise SystemExit("Set AIWS_SIWC_HOST_ID to this host's stable UUIDv4")
     account = subprocess.check_output(
         [*AWS, "sts", "get-caller-identity", "--query", "Account", "--output", "text"]
     )
-    if account.strip() != ACCOUNT.encode():
-        raise SystemExit(f"Select credentials for the dev AWS account ({ACCOUNT})")
+    if account.strip() != expected.encode():
+        raise SystemExit(
+            f"Select credentials for the {environment} AWS account ({expected})"
+        )
 
     # Capture only stdout: the browser prompt and fallback URL go to stderr.
     raw = subprocess.check_output(
@@ -43,7 +48,7 @@ def login():
             "ssm",
             "put-parameter",
             "--name",
-            PARAMETER,
+            parameter,
             "--type",
             "SecureString",
             "--value",
@@ -52,15 +57,18 @@ def login():
         ],
         input=token.encode(),
         capture_output=True,
+        check=False,
     )
     if result.returncode:
-        raise SystemExit(f"Could not write {PARAMETER}; check ssm:PutParameter access")
-    print(f"Updated {PARAMETER}. Warm Lambda instances retain the previous token.")
+        raise SystemExit(f"Could not write {parameter}; check ssm:PutParameter access")
+    print(f"Updated {parameter}. Warm Lambda instances retain the previous token.")
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("environment", choices=ACCOUNTS, nargs="?", default="dev")
     try:
-        login()
+        login(parser.parse_args().environment)
     except FileNotFoundError as error:
         raise SystemExit(f"Command not found: {error.filename}") from None
     except subprocess.CalledProcessError as error:

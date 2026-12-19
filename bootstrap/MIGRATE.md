@@ -28,9 +28,11 @@ it would try to recreate retained resources. If interrupted, recover the generat
 
 ## 2. Import and review
 
-For dev, set `public_endpoint_enabled = false` in the [dev root](../terraform/environments/dev/main.tf)
-before planning the migration. Select the [Terraform role](DEPLOY.md#run-terraform-locally),
-adapting the profile name as needed. Check its account and role ARN before proceeding.
+Set `public_endpoint_enabled = false` in the [selected root](../terraform/environments/)
+before planning the migration. For new application resources, also check the
+[first-deployment prerequisites](../terraform/modules/siwc-lambda/DEPLOY.md#first-deployment).
+Select the [Terraform role](DEPLOY.md#run-terraform-locally) and verify its account
+and ARN before proceeding.
 
 ```sh
 root="terraform/environments/$environment"
@@ -41,8 +43,9 @@ terraform -chdir="$root" plan
 ```
 
 Expect **five imports in dev, two elsewhere**. Stop on any replacement, deletion,
-new certificate, new domain, or change to the regional logging ARN. Dev adds the
-boundary to its logging role in place. The new ACM validation waiter does not
+new certificate, new domain, or change to an existing regional logging ARN.
+Dev adds the boundary to its logging role in place. The other roots also plan
+application resources if not already provisioned. The new ACM validation waiter does not
 issue another certificate. Check [outbound federation](../terraform/modules/account-baseline/DEPLOY.md#check-the-account)
 before enabling account-wide issuance.
 

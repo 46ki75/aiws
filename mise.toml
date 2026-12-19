@@ -25,18 +25,26 @@ uv = "0.14.0"
 zig = "0.17.1"
 
 [tasks."siwc:login:dev"]
-description = "Sign in with ChatGPT and overwrite the dev SIWC access token in SSM"
+run = [{ task = "siwc:login", args = ["dev"] }]
+
+[tasks."siwc:login"]
+description = "Sign in with ChatGPT and overwrite the selected SIWC access token in SSM"
+usage = 'arg "<environment>" { choices "dev" "stg" "prod" }'
 raw = true
-run = "python scripts/login_siwc.py"
+run = 'python -B scripts/login_siwc.py "${usage_environment?}"'
 
 [tasks."siwc:deploy:dev"]
-description = "Dispatch Release SIWC on GitHub main to deploy the dev Lambda"
+run = [{ task = "siwc:deploy", args = ["dev"] }]
+
+[tasks."siwc:deploy"]
+description = "Dispatch Release SIWC on GitHub main for the selected Lambda"
+usage = 'arg "<environment>" { choices "dev" "stg" "prod" }'
 raw = true
 run = '''
 set -eu
 repo=46ki75/aiws
 changes=$(git status --porcelain -- crates Cargo.toml Cargo.lock rust-toolchain.toml \
-  mise.toml mise.lock scripts .github/workflows/release-siwc.yml)
+  mise.toml mise.lock scripts .config/nextest.toml .github/workflows)
 if [ -n "$changes" ]; then
   echo "Release SIWC builds GitHub main, not local changes. Commit or stash these files first:" >&2
   echo "$changes" >&2
@@ -48,7 +56,7 @@ if [ "$head" != "$main" ]; then
   echo "Local HEAD differs from $repo main. Merge your changes and check out the updated main first." >&2
   exit 1
 fi
-gh workflow run release-siwc.yml --repo "$repo" --ref main -f operation=deploy
+gh workflow run release-siwc.yml --repo "$repo" --ref main -f environment="${usage_environment?}" -f operation=deploy
 '''
 
 [tasks."rust:build:lambda"]

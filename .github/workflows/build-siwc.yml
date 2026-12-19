@@ -1,0 +1,29 @@
+name: Build SIWC
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5.6.2
+        with:
+          version: "2026.12.9"
+          cache: false
+      - run: rustup toolchain install --no-self-update
+      - run: mise run check
+      - run: mise run rust:build:lambda
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: siwc-lambda
+          path: target/lambda/aiws-siwc-lambda/bootstrap.zip
+          if-no-files-found: error
+          retention-days: 1
