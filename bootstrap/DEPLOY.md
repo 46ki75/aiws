@@ -1,4 +1,4 @@
-# Bootstrap Terraform state
+# Bootstrap Terraform state and access
 
 Deploy [template.yaml](template.yaml) once per account in `ap-northeast-1`.
 CloudFormation rejects an environment/account mismatch before creating or
@@ -38,11 +38,59 @@ before the first write.
 
 To validate all three roots without connecting to S3, review [mise.toml](../mise.toml),
 run `mise trust` if needed, then run `mise install terraform` and
-`mise run --silent check`.
+`mise run --silent terraform:validate`.
 
-For local access, add the customer-managed policy identified by
-`StateAccessPolicyArn` to the Terraform runner's IAM identity. This policy
-covers state and locking only, not application resources.
+## Run Terraform locally
+
+**Update existing bootstrap stacks first.** Dev plans require the new
+`SiwcRoleBoundaryArn` output. For a new dev installation, also follow
+[First deployment](../terraform/modules/siwc-lambda/DEPLOY.md#first-deployment).
+
+Each stack creates `aiws-<environment>-terraform` and exports its ARN as
+`TerraformDeployRoleArn`. Local access works even when GitHub OIDC is disabled.
+The local trust statement allows [IAM Identity Center roles](https://docs.aws.amazon.com/singlesignon/latest/userguide/referencingpermissionsets.html)
+matching `arn:aws:iam::<account>:role/aws-reserved/sso.amazonaws.com/ap-northeast-1/AWSReservedSSO_AdministratorAccess_*`
+in the same account. Assuming the role limits the Terraform session, not the
+source identity.
+
+For example, add or update a profile in `~/.aws/config` using your existing SSO
+profile and the shared role ARN:
+
+```ini
+[profile aiws-dev-terraform]
+source_profile = <your-dev-sso-profile>
+role_arn = arn:aws:iam::741297776677:role/aiws-dev-terraform
+region = ap-northeast-1
+```
+
+Sign in to the source profile. In a separate shell, select the role for both
+Terraform's S3 backend and AWS provider. Environment credentials can override
+the selected profile, so check the caller ARN:
+
+```sh
+export AWS_PROFILE=aiws-dev-terraform
+aws sts get-caller-identity --query Arn --output text
+```
+
+Continue only if the ARN starts with
+`arn:aws:sts::741297776677:assumed-role/aiws-dev-terraform/`:
+
+```sh
+terraform -chdir=terraform/environments/dev init -lockfile=readonly
+terraform -chdir=terraform/environments/dev plan
+```
+
+If both dev SIWC roles predate the boundary, expect two in-place boundary
+updates. Consolidating Terraform access alone requires no Terraform resource
+changes. Review and apply any expected changes, then plan again to confirm
+no changes.
+
+The role has state and lock access, read access to this stack, and management
+access to the SSM sharing setting, application storage, Lambda functions and log
+groups, and all REST APIs in the Region. Treat it as trusted with application
+data and secrets: it can change Lambda code. It can manage only the two SIWC
+roles and pass only the execution role to Lambda. It cannot update the bootstrap
+stack, change its own permissions, or remove the SIWC [permissions boundary](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html).
 
 ## Optional GitHub Actions access
 
@@ -57,14 +105,29 @@ or `GitHubOidcProvider=existing` if the account already trusts
 If omitted, GitHub access defaults to disabled on new stacks and stays
 unchanged on updates.
 
-Use `TerraformDeployRoleArn` in jobs with the matching environment and
-`id-token: write`. The role trusts only `46ki75/aiws` and grants the same
-state access as the local policy.
+GitHub receives the same infrastructure permissions as local Terraform, not
+just state access. To assume `TerraformDeployRoleArn`, a job in `46ki75/aiws`
+must use the matching environment, `id-token: write`, and audience
+`sts.amazonaws.com`. The [OIDC trust conditions](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html#condition-keys-wif)
+require `refs/heads/main` and the workflow name `Terraform`. Protect `main` and
+review changes to workflows; the name is not a unique file identifier.
+
+The `Release SIWC` workflow uses a [separate release role](../terraform/modules/siwc-lambda/DEPLOY.md).
+The dev root enables that role when `GitHubOidcProvider` is `create` or
+`existing`. Setting it to `disabled` removes GitHub trust from the shared role;
+apply Terraform to remove the release role as well.
 
 ## Updates and deletion
 
-Redeploy the template to the existing stack without changing `Environment`.
-Keep `create` while the stack manages the provider. Deleting a successful
-stack retains the bucket, its HTTPS policy, and any provider it created.
+Use the bootstrap credentials, not the Terraform role, to redeploy the template
+without changing `Environment`. Keep `create` while the stack manages the provider.
+When upgrading a state-only GitHub role, let existing role sessions expire before
+granting infrastructure access. New trust conditions govern new sessions only.
+
+Update the boundary before expanding SIWC role permissions. Before deleting the
+stack or rolling back to a template without the boundary, remove the dependent
+roles or use administrator credentials to roll back their Terraform configuration
+first. Deleting a successful stack retains the bucket, its HTTPS policy, and any
+provider it created.
 If you disable and later re-enable GitHub access, reuse the retained provider
 with `existing`.
