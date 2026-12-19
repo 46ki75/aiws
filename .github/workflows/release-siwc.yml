@@ -1,0 +1,87 @@
+name: Release SIWC
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: Dev release operation
+        type: choice
+        options: [deploy, rollback]
+        required: true
+      rollback_version:
+        description: Previous green version from the deployment summary (rollback only)
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: aiws-dev-siwc-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main' && inputs.operation == 'deploy'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5.6.2
+        with:
+          version: "2026.12.9"
+          cache: false
+      - run: rustup toolchain install --no-self-update
+      - run: mise run check
+      - run: mise run rust:build:lambda
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: siwc-lambda
+          path: target/lambda/aiws-siwc-lambda/bootstrap.zip
+          if-no-files-found: error
+          retention-days: 1
+
+  release:
+    needs: build
+    if: >-
+      !cancelled() && github.ref == 'refs/heads/main' &&
+      (needs.build.result == 'success' || inputs.operation == 'rollback')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment: aiws-dev
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - uses: jdx/mise-action@v5.6.2
+        with:
+          version: "2026.12.9"
+          install_args: python uv
+          cache: false
+      - uses: actions/download-artifact@v8.0.2
+        if: inputs.operation == 'deploy'
+        with:
+          name: siwc-lambda
+          path: deployment
+      - uses: aws-actions/configure-aws-credentials@v6.3.3
+        with:
+          aws-region: ap-northeast-1
+          allowed-account-ids: "741297776677"
+          role-to-assume: arn:aws:iam::741297776677:role/aiws-dev-siwc-release
+          role-session-name: siwc-${{ github.run_id }}-${{ github.run_attempt }}
+          role-duration-seconds: 900
+      - name: Test blue and move green
+        env:
+          OPERATION: ${{ inputs.operation }}
+          ROLLBACK_VERSION: ${{ inputs.rollback_version }}
+        run: |
+          if [[ "$OPERATION" == rollback ]]; then
+            set -- --rollback "$ROLLBACK_VERSION"
+          else
+            set -- --package deployment/bootstrap.zip
+          fi
+          uv run --locked --no-python-downloads --script scripts/release_siwc.py aiws-dev-siwc "$@"

@@ -1,0 +1,98 @@
+# Release SIWC in dev
+
+Terraform creates `aiws-dev-siwc` and points `blue` and `green` at its first
+published version. After that, [Release SIWC](../../../.github/workflows/release-siwc.yml)
+controls code deployment and alias targets. `blue` is for testing; `green` is the
+live target. The [Regional REST API](../proxy-api/) invokes only `green`.
+Its public endpoint is disabled by default.
+
+## First deployment
+
+Use the [dev bootstrap](../../../bootstrap/DEPLOY.md) in account `741297776677`.
+Enable GitHub OIDC there to create the separate release role on the next
+Terraform apply. Protect the `aiws-dev` GitHub environment with required reviewers
+and restrict deployments to `main`. Treat release approval as permission to run
+code with the Lambda execution role.
+
+Use separate credentials with Parameter Store write access to create two
+`SecureString` parameters in `ap-northeast-1` using the default `aws/ssm` key.
+Do not pass their values to Terraform or GitHub Actions.
+
+| Name | Value |
+| --- | --- |
+| `aiws-dev-siwc-proxy-token` | A distinct random client API key, at least 32 printable ASCII characters without spaces |
+| `aiws-dev-siwc-access-token` | The upstream OAuth access token, without the `Bearer ` prefix |
+
+This is manual-token mode: there is no automatic refresh or conversation history.
+Lambda loads both values at cold start. Updating a parameter does not invalidate
+warm instances. A rollback restores code and versioned configuration, not secrets.
+
+Dev uses shared concurrency while the quota request is pending. Select the
+[shared Terraform role](../../../bootstrap/DEPLOY.md#run-terraform-locally) and
+run these commands from the repository root. Verify that the ARN identifies
+`assumed-role/aiws-dev-terraform/` in the dev account.
+
+```sh
+export AWS_REGION=ap-northeast-1
+aws sts get-caller-identity --query Arn --output text
+mise install
+rustup toolchain install --no-self-update
+mise run --silent check
+mise run --silent rust:build:lambda
+terraform -chdir=terraform/environments/dev init -lockfile=readonly
+terraform -chdir=terraform/environments/dev plan
+```
+
+After reviewing the plan, run `terraform -chdir=terraform/environments/dev apply`.
+Check `terraform -chdir=terraform/environments/dev output siwc_lambda` for both
+alias ARNs and a non-null `release_role_arn` before using GitHub Actions.
+
+## Enable the dev endpoint
+
+The [dev root](../../environments/dev/main.tf) sets a [best-effort throttle](https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-request-throttling.html)
+of 1 request per second with a burst of 5 per method, shared by all clients.
+It limits new requests, not active streams or total spend. Invalid keys still
+reach Lambda because the proxy authenticates requests.
+
+Before enabling public access, check the available concurrency:
+
+```sh
+aws lambda get-account-settings --region ap-northeast-1 --query AccountLimit.UnreservedConcurrentExecutions
+```
+
+Once the result is at least 120, uncomment `reserved_concurrent_executions = 20`
+in the dev root, then review and apply the plan. The limit covers both aliases
+together. [Lambda requires 100 executions to remain unreserved](https://docs.aws.amazon.com/lambda/latest/dg/configuration-concurrency.html).
+
+To accept public requests, set `public_endpoint_enabled = true` in the dev root,
+then review and apply again. Get the stage URL and test without credentials:
+
+```sh
+url=$(terraform -chdir=terraform/environments/dev output -json proxy_api | jq -r .invoke_url)
+curl -i --json '{}' "$url/siwc/api-key/v1/responses"
+```
+
+Expect `401` from the proxy, not an upstream inference. Use the proxy token as a
+Bearer token for `POST /siwc/api-key/v1/responses`, `/siwc/api-key/v1/chat/completions`,
+or `/siwc/api-key/v1/messages`. Messages also accepts `x-api-key`. There is no
+separate API Gateway key or JWT route.
+
+## Deploy or roll back
+
+Run **Actions → Release SIWC → Run workflow** on `main`:
+
+- **deploy** builds and checks the selected commit, then publishes the ZIP.
+- **rollback** skips the build. Enter the previous green version number from the
+  deployment summary in `rollback_version`.
+
+Both operations move `blue` first and invoke it with an unauthenticated REST
+event. The test checks the executed version and a streamed `401` authentication
+error. It does not test the upstream token or make an inference request. If the
+test fails, `green` stays unchanged. Otherwise the workflow records the previous
+version and [conditionally updates the alias](https://docs.aws.amazon.com/lambda/latest/api/API_UpdateAlias.html).
+If the update result is unclear, check the live target before retrying:
+
+```sh
+aws lambda get-alias --region ap-northeast-1 --function-name aiws-dev-siwc \
+  --name green --query FunctionVersion --output text
+```

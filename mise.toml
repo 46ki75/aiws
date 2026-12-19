@@ -2,20 +2,67 @@ min_version = "2026.12.9"
 
 [settings]
 auto_install = false
+disable_tools = ["rust"]
+lockfile_platforms = ["macos-arm64", "linux-x64", "linux-arm64"]
 
 [tool_config]
 locked = true
 
+[tool_alias]
+cargo-lambda = "github:cargo-lambda/cargo-lambda"
+
 [tools]
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.154"
+"aqua:zizmorcore/zizmor" = "1.33.1"
+"github:jdx/jactionlint" = "2.7.2"
+# Select the standalone CLI archives, not the Linux Python wheels.
+cargo-lambda = { version = "1.9.2", matching = "cargo-lambda-v" }
+python = "3.14.11"
 terraform = "1.17.3"
+uv = "0.14.0"
+zig = "0.17.1"
+
+[tasks."rust:build:lambda"]
+description = "Package aiws-siwc-lambda for ARM64 Lambda without deploying"
+run = "cargo lambda build --locked --release --arm64 --bin aiws-siwc-lambda --output-format zip"
+
+[tasks."rust:fmt"]
+run = "cargo fmt --all"
+
+[tasks."rust:fmt-check"]
+run = "cargo fmt --all -- --check"
+
+[tasks."rust:lint"]
+run = "cargo clippy --locked --workspace --all-targets -- -D warnings"
+
+[tasks."rust:test"]
+run = [
+  "cargo nextest run --locked --workspace",
+  "cargo test --locked --workspace --doc",
+]
+
+[tasks."rust:test:redis"]
+description = "Test OAuth rotation and history against a disposable AIWS_SIWC_TEST_REDIS_URL"
+run = "cargo nextest run --locked -p aiws-siwc --lib --run-ignored only"
+
+[tasks."rust:ci"]
+depends = ["rust:fmt-check", "rust:lint", "rust:test"]
 
 [tasks.fmt]
+depends = ["rust:fmt"]
 run = "terraform fmt -recursive terraform"
 
 [tasks.fmt-check]
+depends = ["rust:fmt-check"]
 run = "terraform fmt -recursive -check -diff terraform"
 
-[tasks.lint]
+[tasks."lint:actions"]
+run = [
+  "jactionlint --profile correctness --no-online --shellcheck= --pyflakes=",
+  "zizmor --offline --strict-collection .github/workflows",
+]
+
+[tasks."terraform:validate"]
 dir = "terraform/environments"
 # -backend=false still reuses an initialized S3 backend in the default data directory.
 env = { TF_DATA_DIR = ".terraform/lint" }
@@ -26,5 +73,18 @@ for environment in dev stg prod; do
 done
 '''
 
+[tasks."terraform:test"]
+depends = ["terraform:validate"]
+env = { TF_DATA_DIR = ".terraform/lint" }
+run = "terraform -chdir=terraform/environments/dev test -filter=tests/siwc.tftest.hcl"
+
+[tasks.lint]
+depends = ["rust:lint", "lint:actions", "terraform:validate"]
+run = "uv lock --check --offline --script scripts/release_siwc.py"
+
+[tasks.test]
+depends = ["rust:test", "terraform:test"]
+run = "python -B -m unittest discover -s scripts"
+
 [tasks.check]
-depends = ["fmt-check", "lint"]
+depends = ["fmt-check", "lint", "test"]
