@@ -1,9 +1,12 @@
-# Bootstrap the proxy domain, Terraform state, and access
+# Bootstrap Terraform state and access
 
-Deploy [template.yaml](template.yaml) once per account in `ap-northeast-1`.
-CloudFormation rejects an environment/account mismatch before creating or
-updating resources. Each Terraform root restricts both the S3 backend and the
-AWS provider to the same account.
+**Already have a `ProxyDomain` in CloudFormation?** Follow the [one-time
+migration](MIGRATE.md) instead of deploying this template directly. Otherwise
+CloudFormation will delete the live domain and certificate.
+
+Deploy [template.yaml](template.yaml) manually once per account in `ap-northeast-1`.
+It owns the state bucket, Terraform execution role, IAM guardrails, and optional
+GitHub OIDC provider. Use the existing Terraform root for routine changes.
 
 | Environment | AWS account    | Terraform root                          | Proxy domain           |
 | ----------- | -------------- | --------------------------------------- | ---------------------- |
@@ -11,199 +14,134 @@ AWS provider to the same account.
 | stg         | `211307046118` | [stg](../terraform/environments/stg/)   | `stg-aiws.ikuma.cloud` |
 | prod        | `722285836028` | [prod](../terraform/environments/prod/) | `aiws.ikuma.cloud`     |
 
-If dev already runs the two-credential Lambda, [upgrade it before updating
-the permissions boundary](../terraform/modules/siwc-lambda/DEPLOY.md#upgrade-from-two-client-credentials).
+CloudFormation, the Terraform backend, and the AWS provider check the account.
+If dev still runs the two-credential Lambda, [upgrade it before updating the
+boundary](../terraform/modules/siwc-lambda/DEPLOY.md#upgrade-from-two-client-credentials).
 
-Run from the repository root with bootstrap credentials that can manage the
-stack, S3 bucket, and IAM resources in the selected account. For dev, check
-the [regional logging role](#api-gateway-logging) before deploying. Creating
-it also requires permission to update the API Gateway account and pass the
-role to API Gateway.
+## Deploy bootstrap
 
-Every stack provisions its environment's [proxy domain](#proxy-domains).
-Arrange DNS access before the first deployment or an update that adds the
-certificate. CloudFormation waits for DNS validation before it can finish.
+Run from the repository root with administrator credentials for the selected
+account. Select [GitHub access](#optional-github-actions-access) explicitly.
+Use `create` while the stack owns the provider, including on subsequent updates.
 
 ```sh
 environment=dev  # dev, stg, or prod
-
+github=disabled  # use create for the current dev stack, existing for an external provider
+export AWS_REGION=ap-northeast-1
 aws sts get-caller-identity --query Account --output text
 aws cloudformation deploy \
   --stack-name "aiws-$environment-bootstrap" \
   --template-file bootstrap/template.yaml \
   --capabilities CAPABILITY_NAMED_IAM \
   --tags Project=aiws Environment="$environment" \
-  --parameter-overrides Environment="$environment"
+  --parameter-overrides Environment="$environment" GitHubOidcProvider="$github"
 
 aws cloudformation describe-stacks --stack-name "aiws-$environment-bootstrap" \
   --query 'Stacks[0].Outputs' --output yaml
 ```
 
-Compare `BackendConfig` with `backend.tf` in the matching Terraform root.
-Use the default workspace.
-[Allow 15 minutes for versioning to propagate](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-s3-bucket.html#cfn-s3-bucket-versioningconfiguration)
-before the first write.
-
-To validate all three roots without connecting to S3, review [mise.toml](../mise.toml),
-run `mise trust` if needed, then run `mise install terraform` and
-`mise run --silent terraform:validate`.
-
-## API Gateway logging
-
-Dev needs a [CloudWatch Logs role](https://docs.aws.amazon.com/apigateway/latest/developerguide/set-up-logging.html)
-shared by **all REST APIs in the account and Region**. Check with bootstrap
-credentials, not the Terraform role:
-
-```sh
-aws apigateway get-account --region ap-northeast-1 --query cloudwatchRoleArn --output text
-```
-
-- If the command succeeds and returns `None`, append `ApiGatewayLogsRole=create`
-  to `--parameter-overrides` above. This creates `aiws-dev-apigateway-logs` and
-  registers it with API Gateway. Keep `create` while this stack manages it.
-- If a role is already configured outside this stack, leave `ApiGatewayLogsRole`
-  at its default `unmanaged` and verify that the role can write to
-  `/aws/apigateway/aiws-dev-proxy`. Do not overwrite an existing regional role.
-
-The stack retains a logging role it created on deletion because API Gateway
-[keeps the account setting](https://docs.aws.amazon.com/AWSCloudFormation/latest/TemplateReference/aws-resource-apigateway-account.html).
-
-## Proxy domains
-
-Bootstrap credentials must be able to request an ACM certificate, create
-[a Regional custom domain](https://docs.aws.amazon.com/apigateway/latest/developerguide/apigateway-regional-api-custom-domain-create.html)
-and, if needed, create API Gateway's service-linked role. The stack does not
-need access to the public `ikuma.cloud` zone.
-
-1. **While the stack is deploying**, open the pending certificate in ACM in
-   `ap-northeast-1` in the selected account. Have the zone owner publish the
-   [DNS validation CNAME](https://docs.aws.amazon.com/acm/latest/userguide/dns-validation.html)
-   exactly as shown. Keep the record for automatic renewal.
-2. After deployment, retrieve the proposed Route 53 A alias with the bootstrap
-   credentials. Check the hostname against the table above.
-
-   ```sh
-   change=$(aws cloudformation describe-stacks --stack-name "aiws-$environment-bootstrap" \
-     --query "Stacks[0].Outputs[?OutputKey=='ProxyDomainAliasChange'].OutputValue | [0]" --output text)
-   printf '%s\n' "$change"
-   ```
-
-3. With the zone owner's credentials, set `zone_id` to the **public ikuma.cloud
-   hosted zone ID**, not the alias target's hosted zone ID. Create the record:
-
-   ```sh
-   aws route53 change-resource-record-sets --hosted-zone-id "$zone_id" --change-batch "$change"
-   ```
-
-   The batch uses `CREATE`, not `UPSERT`. If a record exists, verify its target
-   instead of overwriting it.
-
-Bootstrap does not route requests to a stage. Only dev has a proxy API. Its
-Terraform role can manage base path mappings on the stack's domain, not DNS or
-certificates. Apply Terraform to map the domain when [enabling the dev endpoint](../terraform/modules/siwc-lambda/DEPLOY.md#enable-the-dev-endpoint).
-Staging and production remain unmapped until they have APIs.
+Compare `BackendConfig` with `backend.tf` in the matching root. Use the default
+workspace. [Allow 15 minutes for versioning to propagate](https://docs.aws.amazon.com/AmazonS3/latest/userguide/manage-versioning-examples.html)
+before the first write to a new bucket.
 
 ## Run Terraform locally
 
-**Update the dev bootstrap stack first.** Terraform requires the stack's
-`ProxyDomainName` output even when the endpoint is disabled. For a new dev
-installation, also follow
-[First deployment](../terraform/modules/siwc-lambda/DEPLOY.md#first-deployment).
-
-Each stack creates `aiws-<environment>-terraform` and exports its ARN as
-`TerraformDeployRoleArn`. Local access works even when GitHub OIDC is disabled.
-The local trust statement allows [IAM Identity Center roles](https://docs.aws.amazon.com/singlesignon/latest/userguide/referencingpermissionsets.html)
+Each stack exports the `aiws-<environment>-terraform` role as `TerraformDeployRoleArn`.
+It trusts the same account's [IAM Identity Center roles](https://docs.aws.amazon.com/singlesignon/latest/userguide/referencingpermissionsets.html)
 matching `arn:aws:iam::<account>:role/aws-reserved/sso.amazonaws.com/ap-northeast-1/AWSReservedSSO_AdministratorAccess_*`
-in the same account. Assuming the role limits the Terraform session, not the
-source identity.
+even when GitHub access is disabled. Assuming the role limits the Terraform
+session, not the source identity.
 
-For example, add or update a profile in `~/.aws/config` using your existing SSO
-profile and the shared role ARN:
+For example, add a profile to `~/.aws/config` using the existing SSO profile:
 
 ```ini
-[profile aiws-dev-terraform]
-source_profile = <your-dev-sso-profile>
+[profile 46ki75-aiws-dev-terraform]
+source_profile = 46ki75-aiws-dev
 role_arn = arn:aws:iam::741297776677:role/aiws-dev-terraform
 region = ap-northeast-1
 ```
 
-Sign in to the source profile. In a separate shell, select the role for both
-Terraform's S3 backend and AWS provider. Environment credentials can override
-the selected profile, so check the caller ARN:
+Sign in to the source profile. Select the role for both the S3 backend and AWS
+provider. Environment credentials can override the profile, so verify the ARN:
 
 ```sh
-export AWS_PROFILE=aiws-dev-terraform
+export AWS_PROFILE=46ki75-aiws-dev-terraform
 aws sts get-caller-identity --query Arn --output text
 ```
 
 Continue only if the ARN starts with
-`arn:aws:sts::741297776677:assumed-role/aiws-dev-terraform/`:
+`arn:aws:sts::741297776677:assumed-role/aiws-dev-terraform/`.
+For a first deployment, arrange [DNS validation](#proxy-domains). Dev also needs
+the [regional logging check](#api-gateway-logging) and [Lambda package](../terraform/modules/siwc-lambda/DEPLOY.md#first-deployment).
 
 ```sh
 terraform -chdir=terraform/environments/dev init -lockfile=readonly
 terraform -chdir=terraform/environments/dev plan
 ```
 
-If the plan proposes creating an outbound issuer, [check the account setting](#dev-outbound-identity-federation)
+If the plan proposes creating an outbound issuer, [check the account setting](../terraform/modules/account-baseline/DEPLOY.md#check-the-account)
 before applying. Review and apply the expected changes, then plan again to
-confirm no changes.
+confirm no changes. To validate all three roots offline from the backend,
+review [mise.toml](../mise.toml), run `mise trust` if needed, then run
+`mise install terraform` and `mise run --silent terraform:validate`.
 
-The role has state and lock access, read access to this stack, and management
-access to the SSM sharing setting, application storage, Lambda functions and log
-groups, and all REST APIs, API keys and usage plans in the Region. Treat it as
-trusted with application data and secrets: it can read gateway keys and change
-Lambda code. It can manage only the two SIWC roles and pass only the execution
-role to Lambda. It cannot update the bootstrap stack, change its own permissions,
-or remove the SIWC [permissions boundary](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html).
+## Proxy domains
 
-## Dev outbound identity federation
+Terraform manages each [Regional domain and certificate](../terraform/modules/account-baseline/domain.tf).
+The public `ikuma.cloud` hosted zone remains in a separate account.
 
-Only dev opts into [IAM outbound identity federation](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_outbound_getting_started.html).
-This account-wide setting lets principals that already have `sts:GetWebIdentityToken`
-request signed JWTs. The dev Terraform role can enable and read the setting,
-but cannot disable it or request tokens. This is independent of GitHub OIDC.
+1. For a new certificate, have the zone owner publish the [DNS validation CNAME](https://docs.aws.amazon.com/acm/latest/userguide/dns-validation.html)
+   shown by ACM in `ap-northeast-1` **while Terraform waits for issuance**.
+   Keep it for automatic renewal.
+2. After applying, run `terraform output proxy_domain` in the matching root.
+   Have the zone owner create an A alias for `name` with
+   `regional_domain_name` and `regional_zone_id` as the target, and target
+   health evaluation off. Verify existing records rather than overwriting them.
 
-Before the first apply, check with the updated dev Terraform role:
+Provisioning a domain does not expose a stage. Only dev has an API, and its
+[public endpoint](../terraform/modules/siwc-lambda/DEPLOY.md#enable-the-dev-endpoint)
+is disabled by default.
+
+## API Gateway logging
+
+The [dev proxy API](../terraform/modules/proxy-api/logging.tf) manages the
+[CloudWatch Logs role](https://docs.aws.amazon.com/apigateway/latest/developerguide/set-up-logging.html)
+shared by **all REST APIs in the account and Region**. Before the first apply:
 
 ```sh
-aws iam get-outbound-web-identity-federation-info --region ap-northeast-1
+aws apigateway get-account --region ap-northeast-1 --query cloudwatchRoleArn --output text
 ```
 
-- `FeatureDisabled`: proceed with the reviewed plan to create the issuer.
-- `JwtVendingEnabled: true`: if Terraform plans to create the issuer, check
-  that no other stack manages it. To adopt it, import by account ID and replan:
+Expect `None` for a new installation. If the old stack owns the role, use the
+[migration](MIGRATE.md). Otherwise stop and coordinate with the existing role's
+owner; do not overwrite a regional setting managed elsewhere.
 
-  ```sh
-  terraform -chdir=terraform/environments/dev import \
-    'module.account_baseline.aws_iam_outbound_web_identity_federation.account[0]' 741297776677
-  terraform -chdir=terraform/environments/dev plan
-  ```
+## Guardrails
 
-- For other errors, stop and check the caller and bootstrap permissions.
+The Terraform role can manage state, application storage, Lambda functions,
+log groups, proxy certificates and domains, regional REST APIs, keys, usage plans,
+and selected account settings. Treat it as trusted with application data:
+it can read gateway keys and change Lambda code. It cannot update the bootstrap
+stack, edit its own policies, or remove the [permissions boundary](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html).
 
-After applying, `terraform -chdir=terraform/environments/dev output -raw outbound_oidc_issuer`
-returns the account's public issuer URL, not a JWT. The baseline protects the
-issuer with `prevent_destroy`. Enabling issuance does not authorize clients or
-create `/siwc/jwt` routes. Keep using the [Pi API-key configuration](../terraform/modules/siwc-lambda/DEPLOY.md#configure-pi)
-until API Gateway trusts the intended issuer, audience and IAM subject.
+Terraform attaches `ApplicationRoleBoundaryArn` to application roles. Its
+physical name remains `aiws-<environment>-siwc-boundary` to preserve existing
+attachments. The boundary separates execution, release, gateway logging and JWT
+permissions by role ARN. Only execution roles can be passed to Lambda, and only
+the logging role to API Gateway. Review trust policies separately: the boundary
+does not control who can assume a role.
 
 ## Optional GitHub Actions access
 
-Use `aiws-dev`, `aiws-stg`, or `aiws-prod` as the [GitHub environment](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws).
-For example, `Environment=prod` in CloudFormation requires `environment: aiws-prod`
-in the workflow job. Restrict deployment branches and require approval for
-production before enabling access.
+Choose `disabled`, `create` for a new provider, or `existing` to reuse the
+account's `https://token.actions.githubusercontent.com` provider with audience
+`sts.amazonaws.com`. Restrict deployment branches and require approval for
+production in the [GitHub environment](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws).
 
-Append `GitHubOidcProvider=create` to `--parameter-overrides` for a new provider
-or `GitHubOidcProvider=existing` if the account already trusts
-`https://token.actions.githubusercontent.com` with audience `sts.amazonaws.com`.
-If omitted, GitHub access defaults to disabled on new stacks and stays
-unchanged on updates.
-
-GitHub receives the same infrastructure permissions as local Terraform, not
-just state access. To assume `TerraformDeployRoleArn`, a job in `46ki75/aiws`
-must use the matching environment, `id-token: write`, and audience
-`sts.amazonaws.com`. The [OIDC trust conditions](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html#condition-keys-wif)
+GitHub receives the same infrastructure permissions as local Terraform.
+To assume `TerraformDeployRoleArn`, a job in `46ki75/aiws` must use the matching
+`aiws-<environment>` environment, `id-token: write`, and `sts.amazonaws.com`
+audience. The [OIDC trust conditions](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html#condition-keys-wif)
 require `refs/heads/main` and the workflow name `Terraform`. Protect `main` and
 review changes to workflows; the name is not a unique file identifier.
 
@@ -214,18 +152,11 @@ apply Terraform to remove the release role as well.
 
 ## Updates and deletion
 
-Use the bootstrap credentials, not the Terraform role, to redeploy the template
-without changing `Environment`. Keep `create` while the stack manages the provider.
-When upgrading a state-only GitHub role, let existing role sessions expire before
-granting infrastructure access. New trust conditions govern new sessions only.
+Redeploy bootstrap only to change state infrastructure, trust, or permissions
+outside the current guardrails. Use administrator credentials, not the Terraform
+role. Do not change `Environment`. New trust conditions govern new sessions only.
 
-Before deleting the stack, disable any public endpoint and apply Terraform to
-remove its domain mapping. Remove the DNS alias from `ikuma.cloud`.
-
-Update the boundary before expanding SIWC role permissions. Before deleting the
-stack or rolling back to a template without the boundary, remove the dependent
-roles or use administrator credentials to roll back their Terraform configuration
-first. Deleting a successful stack retains the bucket, its HTTPS policy, and any
-provider it created.
-If you disable and later re-enable GitHub access, reuse the retained provider
-with `existing`.
+Before deleting the stack, remove dependent roles and retire Terraform-managed
+resources. Coordinate DNS removal with the zone owner. Deleting a successful
+stack retains the bucket, its HTTPS policy, and any provider it created. If you
+disable and later re-enable GitHub access, reuse the retained provider with `existing`.

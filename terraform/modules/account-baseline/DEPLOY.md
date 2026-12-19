@@ -1,0 +1,77 @@
+# Outbound identity federation
+
+Terraform manages the account's [IAM outbound identity federation](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_outbound_getting_started.html)
+issuer and `aiws-<environment>-jwt` role in dev, staging, and production.
+The [bootstrap stack](../../../bootstrap/DEPLOY.md#guardrails) supplies the shared
+permissions boundary. Terraform derives the audience from the [proxy domain](domain.tf).
+
+## Check the account
+
+**Enabling issuance affects the entire account.** Review existing grants of
+`sts:GetWebIdentityToken` first: those principals can also request tokens once
+the issuer is enabled. The Terraform role can enable and read the setting, but
+cannot disable it or request tokens directly.
+
+From the repository root, use the matching Terraform role and verify the account
+against the [environment table](../../../bootstrap/DEPLOY.md):
+
+```sh
+environment=dev  # dev, stg, or prod
+root="terraform/environments/$environment"
+account_id=$(aws sts get-caller-identity --query Account --output text)
+printf '%s\n' "$account_id"
+aws iam get-outbound-web-identity-federation-info --region ap-northeast-1
+```
+
+- `FeatureDisabled`: expect Terraform to create the issuer.
+- `JwtVendingEnabled: true`: leave an issuer already in state alone. If Terraform
+  plans to create it, confirm no other stack manages it, then import and replan:
+
+  ```sh
+  terraform -chdir="$root" import \
+    'module.account_baseline.aws_iam_outbound_web_identity_federation.account[0]' "$account_id"
+  terraform -chdir="$root" plan
+  ```
+
+- For other errors, stop and check the caller and bootstrap permissions.
+
+Review and apply the plan. The issuer is protected by `prevent_destroy`.
+These outputs contain the issuer URL (`iss`), role ARN (`sub`), and HTTPS
+proxy origin (`aud`), never a JWT:
+
+```sh
+terraform -chdir="$root" output -raw outbound_oidc_issuer
+terraform -chdir="$root" output jwt_role
+```
+
+## Request a proxy JWT
+
+The [JWT role](jwt.tf) trusts the same account's `AdministratorAccess` SSO
+roles, not Terraform or GitHub Actions. IAM checks [`aws:PrincipalArn`](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_condition-keys.html#condition-keys-principalarn)
+against the IAM role behind the `assumed-role/AWSReservedSSO_AdministratorAccess_*`
+session. Use your SSO profile as the source and `jwt_role.arn` as the target.
+For example, in `~/.aws/config`:
+
+```ini
+[profile aiws-dev-jwt]
+source_profile = <your-dev-sso-profile>
+role_arn = arn:aws:iam::741297776677:role/aiws-dev-jwt
+region = ap-northeast-1
+```
+
+Sign in to the source profile. Verify the caller ARN contains
+`assumed-role/aiws-dev-jwt/`, then use regional STS with `jwt_role.audience`.
+The role permits only RS256 tokens for that audience, valid for at most five
+minutes. Use a private shell with tracing disabled and unset `jwt` after use.
+
+```sh
+aws sts get-caller-identity --profile aiws-dev-jwt --query Arn --output text
+jwt=$(aws sts get-web-identity-token --profile aiws-dev-jwt --region ap-northeast-1 \
+  --audience https://dev-aiws.ikuma.cloud --signing-algorithm RS256 \
+  --duration-seconds 300 --query WebIdentityToken --output text)
+```
+
+The [token subject](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_outbound_token_claims.html)
+is the IAM role ARN, not the SSO user or session ARN. Issuance does not create
+`/siwc/jwt` routes or change API authorization. Keep using the
+[Pi API-key configuration](../siwc-lambda/DEPLOY.md#configure-pi).

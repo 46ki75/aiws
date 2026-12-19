@@ -1,15 +1,11 @@
 AWSTemplateFormatVersion: '2010-09-09'
-Description: Proxy domain, Terraform state, and a shared execution role for local and optional GitHub Actions access in one aiws account.
+# Existing stacks owning a proxy domain: follow MIGRATE.md BEFORE deploying this template.
+Description: Terraform state, execution access and application IAM guardrails for one aiws account.
 
 Parameters:
   Environment:
     Type: String
     AllowedValues: [dev, stg, prod]
-  ApiGatewayLogsRole:
-    Type: String
-    AllowedValues: [unmanaged, create]
-    Default: unmanaged
-    Description: Leave the regional API Gateway logging role unchanged, or create and register one.
   GitHubOidcProvider:
     Type: String
     AllowedValues: [disabled, create, existing]
@@ -38,8 +34,6 @@ Rules:
         AssertDescription: The deployment account must match the selected environment.
 
 Conditions:
-  IsDev: !Equals [!Ref Environment, dev]
-  CreateApiGatewayLogsRole: !Equals [!Ref ApiGatewayLogsRole, create]
   EnableGitHub: !Not [!Equals [!Ref GitHubOidcProvider, disabled]]
   CreateProvider: !Equals [!Ref GitHubOidcProvider, create]
 
@@ -105,6 +99,7 @@ Resources:
             Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
             Resource: !Sub '${StateBucket.Arn}/aiws/terraform.tfstate.tflock'
 
+  # Keep the original logical and physical names: live SIWC roles reference this policy ARN.
   SiwcRoleBoundary:
     Type: AWS::IAM::ManagedPolicy
     Properties:
@@ -112,12 +107,17 @@ Resources:
       PolicyDocument:
         Version: '2012-10-17'
         Statement:
-          - Sid: RunProxy
+          - Sid: WriteFunctionLogs
             Effect: Allow
-            Action: [logs:CreateLogStream, logs:PutLogEvents, ssm:GetParameters]
-            Resource:
-              - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/aiws-${Environment}-siwc:*'
-              - !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/aiws-${Environment}-siwc-access-token'
+            Action: [logs:CreateLogStream, logs:PutLogEvents]
+            Resource: !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/aiws-${Environment}-*'
+            Condition:
+              ArnLike:
+                aws:PrincipalArn: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-*-execution'
+          - Sid: ReadUpstreamToken
+            Effect: Allow
+            Action: ssm:GetParameters
+            Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/aiws-${Environment}-siwc-access-token'
             Condition:
               ArnEquals:
                 aws:PrincipalArn: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-siwc-execution'
@@ -129,61 +129,54 @@ Resources:
               - lambda:PublishVersion
               - lambda:GetAlias
               - lambda:UpdateAlias
-            Resource:
-              - !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:aiws-${Environment}-siwc'
-              - !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:aiws-${Environment}-siwc:blue'
-              - !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:aiws-${Environment}-siwc:green'
+            Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:aiws-${Environment}-*'
             Condition:
-              ArnEquals:
-                aws:PrincipalArn: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-siwc-release'
+              ArnLike:
+                aws:PrincipalArn: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-*-release'
           - Sid: SmokeTestBlue
             Effect: Allow
             Action: lambda:InvokeFunction
-            Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:aiws-${Environment}-siwc:blue'
+            Resource: !Sub 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:aiws-${Environment}-*:blue'
+            Condition:
+              ArnLike:
+                aws:PrincipalArn: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-*-release'
+          - Sid: WriteGatewayLogs
+            Effect: Allow
+            Action:
+              - logs:CreateLogGroup
+              - logs:CreateLogStream
+              - logs:DescribeLogStreams
+              - logs:PutLogEvents
+              - logs:GetLogEvents
+              - logs:FilterLogEvents
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/apigateway/aiws-${Environment}-*'
+              - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:API-Gateway-Execution-Logs_*'
             Condition:
               ArnEquals:
-                aws:PrincipalArn: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-siwc-release'
-
-  ApiGatewayCloudWatchRole:
-    Type: AWS::IAM::Role
-    Condition: CreateApiGatewayLogsRole
-    # Deleting AWS::ApiGateway::Account does not clear the regional role ARN.
-    DeletionPolicy: RetainExceptOnCreate
-    UpdateReplacePolicy: Retain
-    Properties:
-      RoleName: !Sub 'aiws-${Environment}-apigateway-logs'
-      AssumeRolePolicyDocument:
-        Version: '2012-10-17'
-        Statement:
-          - Effect: Allow
-            Principal:
-              Service: apigateway.amazonaws.com
-            Action: sts:AssumeRole
-      ManagedPolicyArns:
-        - !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs'
-
-  ApiGatewayAccount:
-    Type: AWS::ApiGateway::Account
-    Condition: CreateApiGatewayLogsRole
-    Properties:
-      CloudWatchRoleArn: !GetAtt ApiGatewayCloudWatchRole.Arn
-
-  ProxyCertificate:
-    Type: AWS::CertificateManager::Certificate
-    Properties:
-      DomainName: !FindInMap [ProxyDomains, !Ref Environment, Name]
-      ValidationMethod: DNS
-
-  ProxyDomain:
-    Type: AWS::ApiGateway::DomainName
-    Properties:
-      DomainName: !FindInMap [ProxyDomains, !Ref Environment, Name]
-      RegionalCertificateArn: !Ref ProxyCertificate
-      EndpointConfiguration:
-        Types: [REGIONAL]
-      EndpointAccessMode: STRICT
-      SecurityPolicy: SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09
-      RoutingMode: BASE_PATH_MAPPING_ONLY
+                aws:PrincipalArn: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-apigateway-logs'
+          - Sid: DiscoverGatewayLogs
+            Effect: Allow
+            Action: logs:DescribeLogGroups
+            Resource: '*'
+            Condition:
+              StringEquals:
+                aws:RequestedRegion: !Ref 'AWS::Region'
+              ArnEquals:
+                aws:PrincipalArn: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-apigateway-logs'
+          - Sid: RequestProxyJwt
+            Effect: Allow
+            Action: sts:GetWebIdentityToken
+            Resource: '*'
+            Condition:
+              ArnEquals:
+                aws:PrincipalArn: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-jwt'
+              ForAllValues:StringEquals:
+                sts:IdentityTokenAudience: !Sub
+                  - 'https://${Domain}'
+                  - Domain: !FindInMap [ProxyDomains, !Ref Environment, Name]
+              'Null':
+                sts:IdentityTokenAudience: 'false'
 
   TerraformResourceAccess:
     Type: AWS::IAM::ManagedPolicy
@@ -196,15 +189,12 @@ Resources:
             Effect: Allow
             Action: [cloudformation:DescribeStacks, cloudformation:GetTemplate]
             Resource: !Ref 'AWS::StackId'
-          - !If
-            - IsDev
-            - Sid: EnableOutboundIdentityFederation
-              Effect: Allow
-              Action:
-                - iam:EnableOutboundWebIdentityFederation
-                - iam:GetOutboundWebIdentityFederationInfo
-              Resource: '*'
-            - !Ref 'AWS::NoValue'
+          - Sid: EnableOutboundIdentityFederation
+            Effect: Allow
+            Action:
+              - iam:EnableOutboundWebIdentityFederation
+              - iam:GetOutboundWebIdentityFederationInfo
+            Resource: '*'
           - Sid: ManageDocumentSharingSetting
             Effect: Allow
             Action: [ssm:GetServiceSetting, ssm:UpdateServiceSetting, ssm:ResetServiceSetting]
@@ -249,13 +239,94 @@ Resources:
               - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*restapis*'
               - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*apikeys*'
               - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*usageplans*'
-          - Sid: ManageProxyMappings
+          - Sid: ManageGatewayLogging
             Effect: Allow
-            Action: [apigateway:GET, apigateway:POST, apigateway:PATCH, apigateway:DELETE]
+            Action: [apigateway:GET, apigateway:PATCH]
+            Resource: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/account'
+          - Sid: CreateRegionalDomain
+            Effect: Allow
+            Action: apigateway:POST
+            Resource: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames'
+            Condition:
+              StringEquals:
+                aws:RequestTag/Project: aiws
+                aws:RequestTag/Environment: !Ref Environment
+          - Sid: AttachRegionalCertificate
+            Effect: Allow
+            Action: apigateway:AddCertificateToDomain
+            Resource: !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames'
+            Condition:
+              ForAnyValue:StringEquals:
+                apigateway:Request/EndpointType: REGIONAL
+          - Sid: ManageDomainAndMappings
+            Effect: Allow
+            Action:
+              - apigateway:GET
+              - apigateway:POST
+              - apigateway:PATCH
+              - apigateway:DELETE
+              - apigateway:PUT
+              - apigateway:AddCertificateToDomain
+              - apigateway:RemoveCertificateFromDomain
             Resource:
-              - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames/${ProxyDomain}/basepathmappings'
-              - !Sub 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames/${ProxyDomain}/basepathmappings/*'
-          - Sid: ReadAndTagSiwcRoles
+              - !Sub
+                - 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames/${Domain}'
+                - Domain: !FindInMap [ProxyDomains, !Ref Environment, Name]
+              - !Sub
+                - 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/domainnames/${Domain}/basepathmappings*'
+                - Domain: !FindInMap [ProxyDomains, !Ref Environment, Name]
+              - !Sub
+                - 'arn:${AWS::Partition}:apigateway:${AWS::Region}::/tags/*domainnames*${Domain}'
+                - Domain: !FindInMap [ProxyDomains, !Ref Environment, Name]
+          - Sid: CreateGatewayServiceLinkedRole
+            Effect: Allow
+            Action: iam:CreateServiceLinkedRole
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/ops.apigateway.amazonaws.com/AWSServiceRoleForAPIGateway'
+            Condition:
+              StringEquals:
+                iam:AWSServiceName: ops.apigateway.amazonaws.com
+          - Sid: RequestProxyCertificate
+            Effect: Allow
+            Action: acm:RequestCertificate
+            Resource: '*'
+            Condition:
+              StringEquals:
+                aws:RequestedRegion: !Ref 'AWS::Region'
+                aws:RequestTag/Project: aiws
+                aws:RequestTag/Environment: !Ref Environment
+                acm:ValidationMethod: DNS
+              ForAllValues:StringEquals:
+                acm:DomainNames: !FindInMap [ProxyDomains, !Ref Environment, Name]
+              'Null':
+                acm:DomainNames: 'false'
+          - Sid: TagNewProxyCertificate
+            Effect: Allow
+            Action: acm:AddTagsToCertificate
+            Resource: !Sub 'arn:${AWS::Partition}:acm:${AWS::Region}:${AWS::AccountId}:certificate/*'
+            Condition:
+              StringEquals:
+                aws:RequestTag/Project: aiws
+                aws:RequestTag/Environment: !Ref Environment
+              StringEqualsIfExists:
+                aws:ResourceTag/Project: aiws
+                aws:ResourceTag/Environment: !Ref Environment
+          - Sid: ManageProxyCertificates
+            Effect: Allow
+            Action: [acm:DescribeCertificate, acm:ListTagsForCertificate, acm:DeleteCertificate]
+            Resource: !Sub 'arn:${AWS::Partition}:acm:${AWS::Region}:${AWS::AccountId}:certificate/*'
+            Condition:
+              StringEquals:
+                aws:ResourceTag/Project: aiws
+                aws:ResourceTag/Environment: !Ref Environment
+
+  TerraformRoleAccess:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub 'aiws-${Environment}-terraform-roles'
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: ReadAndTagApplicationRoles
             Effect: Allow
             Action:
               - iam:GetRole
@@ -267,9 +338,11 @@ Resources:
               - iam:TagRole
               - iam:UntagRole
             Resource:
-              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-siwc-execution'
-              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-siwc-release'
-          - Sid: ManageBoundedSiwcRoles
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-*-execution'
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-*-release'
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-jwt'
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-apigateway-logs'
+          - Sid: ManageBoundedApplicationRoles
             Effect: Allow
             Action:
               - iam:CreateRole
@@ -281,18 +354,35 @@ Resources:
               - iam:DeleteRolePolicy
               - iam:DeleteRole
             Resource:
-              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-siwc-execution'
-              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-siwc-release'
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-*-execution'
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-*-release'
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-jwt'
+              - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-apigateway-logs'
             Condition:
               ArnEquals:
                 iam:PermissionsBoundary: !Ref SiwcRoleBoundary
-          - Sid: PassExecutionRoleToLambda
+          - Sid: AttachGatewayLoggingPolicy
+            Effect: Allow
+            Action: [iam:AttachRolePolicy, iam:DetachRolePolicy]
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-apigateway-logs'
+            Condition:
+              ArnEquals:
+                iam:PermissionsBoundary: !Ref SiwcRoleBoundary
+                iam:PolicyARN: !Sub 'arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs'
+          - Sid: PassExecutionRolesToLambda
             Effect: Allow
             Action: iam:PassRole
-            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-siwc-execution'
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-*-execution'
             Condition:
               StringEquals:
                 iam:PassedToService: lambda.amazonaws.com
+          - Sid: PassLoggingRoleToGateway
+            Effect: Allow
+            Action: iam:PassRole
+            Resource: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-apigateway-logs'
+            Condition:
+              StringEquals:
+                iam:PassedToService: apigateway.amazonaws.com
 
   GitHubProvider:
     Type: AWS::IAM::OIDCProvider
@@ -311,6 +401,7 @@ Resources:
       ManagedPolicyArns:
         - !Ref TerraformStateAccess
         - !Ref TerraformResourceAccess
+        - !Ref TerraformRoleAccess
       AssumeRolePolicyDocument:
         Version: '2012-10-17'
         Statement:
@@ -348,25 +439,8 @@ Outputs:
     Value: !Ref TerraformStateAccess
   TerraformDeployRoleArn:
     Value: !GetAtt TerraformDeployRole.Arn
-  SiwcRoleBoundaryArn:
+  ApplicationRoleBoundaryArn:
     Value: !Ref SiwcRoleBoundary
-  ProxyDomainName:
-    Value: !Ref ProxyDomain
-  ProxyDomainAliasChange:
-    Description: Route 53 change batch for the public ikuma.cloud hosted zone.
-    Value: !Sub |-
-      {"Changes": [{
-        "Action": "CREATE",
-        "ResourceRecordSet": {
-          "Name": "${ProxyDomain}",
-          "Type": "A",
-          "AliasTarget": {
-            "DNSName": "${ProxyDomain.RegionalDomainName}",
-            "HostedZoneId": "${ProxyDomain.RegionalHostedZoneId}",
-            "EvaluateTargetHealth": false
-          }
-        }
-      }]}
   BackendConfig:
     Description: Terraform S3 backend settings for the default workspace.
     Value: !Sub |-

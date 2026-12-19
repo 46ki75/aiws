@@ -1,6 +1,7 @@
 module "account_baseline" {
   source = "../../modules/account-baseline"
 
+  environment                  = "dev"
   outbound_identity_federation = true
 }
 
@@ -12,17 +13,13 @@ module "proxy_storage" {
   history_capacity = { read = 4, write = 4 }
 }
 
-data "aws_cloudformation_stack" "bootstrap" {
-  name = "aiws-dev-bootstrap"
-}
-
 module "siwc_lambda" {
   source = "../../modules/siwc-lambda"
 
   environment              = "dev"
   bootstrap_zip            = "${path.root}/../../../target/lambda/aiws-siwc-lambda/bootstrap.zip"
-  permissions_boundary_arn = data.aws_cloudformation_stack.bootstrap.outputs["SiwcRoleBoundaryArn"]
-  github_releases          = data.aws_cloudformation_stack.bootstrap.parameters["GitHubOidcProvider"] != "disabled"
+  permissions_boundary_arn = module.account_baseline.permissions_boundary_arn
+  github_releases          = module.account_baseline.github_oidc_enabled
 
   # Enable once Tokyo has at least 120 unreserved executions.
   # reserved_concurrent_executions = 20
@@ -31,16 +28,25 @@ module "siwc_lambda" {
 module "proxy_api" {
   source = "../../modules/proxy-api"
 
-  environment             = "dev"
-  siwc_green_arn          = module.siwc_lambda.alias_arns.green
-  public_endpoint_enabled = false
-  custom_domain_name      = data.aws_cloudformation_stack.bootstrap.outputs["ProxyDomainName"]
-  throttling              = { rate = 1, burst = 5 }
-  usage_plan              = { daily_quota = 1000, clients = ["pi"] }
+  environment              = "dev"
+  siwc_green_arn           = module.siwc_lambda.alias_arns.green
+  public_endpoint_enabled  = false
+  custom_domain_name       = module.account_baseline.proxy_domain.name
+  permissions_boundary_arn = module.account_baseline.permissions_boundary_arn
+  throttling               = { rate = 1, burst = 5 }
+  usage_plan               = { daily_quota = 1000, clients = ["pi"] }
 }
 
 output "outbound_oidc_issuer" {
   value = module.account_baseline.outbound_oidc_issuer
+}
+
+output "jwt_role" {
+  value = module.account_baseline.jwt_role
+}
+
+output "proxy_domain" {
+  value = module.account_baseline.proxy_domain
 }
 
 output "proxy_api" {

@@ -92,6 +92,7 @@ resource "aws_api_gateway_stage" "proxy" {
   deployment_id = aws_api_gateway_deployment.proxy.id
   stage_name    = var.environment
   tags          = local.tags
+  depends_on    = [aws_api_gateway_account.logging]
 
   access_log_settings {
     destination_arn = aws_cloudwatch_log_group.access.arn

@@ -4,6 +4,27 @@ mock_provider "aws" {
     defaults        = { account_id = "741297776677" }
   }
 
+  mock_data "aws_cloudformation_stack" {
+    override_during = plan
+    defaults = {
+      parameters = { GitHubOidcProvider = "disabled" }
+      outputs    = { ApplicationRoleBoundaryArn = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary" }
+    }
+  }
+
+  mock_resource "aws_acm_certificate" {
+    override_during = plan
+    defaults        = { arn = "arn:aws:acm:ap-northeast-1:741297776677:certificate/test" }
+  }
+
+  mock_resource "aws_api_gateway_domain_name" {
+    override_during = plan
+    defaults = {
+      regional_domain_name = "d-example.execute-api.ap-northeast-1.amazonaws.com"
+      regional_zone_id     = "ZEXAMPLE"
+    }
+  }
+
   mock_data "aws_region" {
     override_during = plan
     defaults        = { region = "ap-northeast-1" }
@@ -45,6 +66,26 @@ override_resource {
   values          = { arn = "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc:green" }
 }
 
+run "old_bootstrap" {
+  command = plan
+
+  module {
+    source = "../../modules/account-baseline"
+  }
+
+  variables {
+    environment = "dev"
+  }
+
+  override_data {
+    target          = data.aws_cloudformation_stack.bootstrap
+    override_during = plan
+    values          = { outputs = { SiwcRoleBoundaryArn = "old" } }
+  }
+
+  expect_failures = [data.aws_cloudformation_stack.bootstrap]
+}
+
 run "outbound_federation_defaults_off" {
   command = plan
 
@@ -52,9 +93,170 @@ run "outbound_federation_defaults_off" {
     source = "../../modules/account-baseline"
   }
 
+  variables {
+    environment = "dev"
+  }
+
   assert {
-    condition     = length(aws_iam_outbound_web_identity_federation.account) == 0 && output.outbound_oidc_issuer == null
-    error_message = "Accounts must opt in before Terraform manages their outbound issuer."
+    condition = (
+      aws_acm_certificate.proxy.domain_name == "dev-aiws.ikuma.cloud" &&
+      aws_acm_certificate.proxy.validation_method == "DNS" &&
+      aws_acm_certificate_validation.proxy.certificate_arn == aws_acm_certificate.proxy.arn &&
+      aws_api_gateway_domain_name.proxy.regional_certificate_arn == aws_acm_certificate_validation.proxy.certificate_arn &&
+      aws_api_gateway_domain_name.proxy.domain_name == aws_acm_certificate.proxy.domain_name &&
+      aws_api_gateway_domain_name.proxy.endpoint_configuration[0].types == tolist(["REGIONAL"]) &&
+      aws_api_gateway_domain_name.proxy.endpoint_access_mode == "STRICT" &&
+      aws_api_gateway_domain_name.proxy.security_policy == "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09" &&
+      aws_api_gateway_domain_name.proxy.routing_mode == "BASE_PATH_MAPPING_ONLY" &&
+      output.proxy_domain == {
+        name                 = "dev-aiws.ikuma.cloud"
+        regional_domain_name = "d-example.execute-api.ap-northeast-1.amazonaws.com"
+        regional_zone_id     = "ZEXAMPLE"
+      }
+    )
+    error_message = "Provision the DNS-validated Regional domain and its alias target independently of federation."
+  }
+
+  assert {
+    condition = (
+      length(aws_iam_outbound_web_identity_federation.account) == 0 && output.outbound_oidc_issuer == null &&
+      length(aws_iam_role.jwt) == 0 && length(aws_iam_role_policy.jwt) == 0 && output.jwt_role == null
+    )
+    error_message = "Accounts must opt in before Terraform manages their outbound issuer and JWT role."
+  }
+}
+
+run "jwt_role" {
+  command = plan
+
+  module {
+    source = "../../modules/account-baseline"
+  }
+
+  variables {
+    environment                  = "dev"
+    outbound_identity_federation = true
+  }
+
+  override_resource {
+    target          = aws_iam_role.jwt[0]
+    override_during = plan
+    values          = { arn = "arn:aws:iam::741297776677:role/aiws-dev-jwt" }
+  }
+
+  assert {
+    condition = (
+      aws_iam_role.jwt[0].name == "aiws-dev-jwt" &&
+      aws_iam_role.jwt[0].permissions_boundary == "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary" &&
+      output.jwt_role.arn == "arn:aws:iam::741297776677:role/aiws-dev-jwt" &&
+      output.jwt_role.audience == "https://dev-aiws.ikuma.cloud" &&
+      jsondecode(aws_iam_role.jwt[0].assume_role_policy).Statement == [{
+        Sid       = "LocalAdministrators"
+        Effect    = "Allow"
+        Principal = { AWS = "arn:aws:iam::741297776677:root" }
+        Action    = "sts:AssumeRole"
+        Condition = {
+          ArnLike = {
+            "aws:PrincipalArn" = "arn:aws:iam::741297776677:role/aws-reserved/sso.amazonaws.com/ap-northeast-1/AWSReservedSSO_AdministratorAccess_*"
+          }
+        }
+      }]
+    )
+    error_message = "Only same-account SSO administrators may assume the dedicated, bounded JWT role."
+  }
+
+  assert {
+    condition = (
+      aws_iam_role_policy.jwt[0].role == aws_iam_role.jwt[0].name &&
+      jsondecode(aws_iam_role_policy.jwt[0].policy).Statement == [{
+        Effect   = "Allow"
+        Action   = "sts:GetWebIdentityToken"
+        Resource = "*"
+        Condition = {
+          "ForAllValues:StringEquals" = { "sts:IdentityTokenAudience" = output.jwt_role.audience }
+          Null                        = { "sts:IdentityTokenAudience" = "false" }
+          NumericLessThanEquals       = { "sts:DurationSeconds" = 300 }
+          StringEquals                = { "sts:SigningAlgorithm" = "RS256", "sts:SubjectMode" = "AWSIdentity" }
+        }
+      }]
+    )
+    error_message = "Require a nonempty, environment-only audience and AWS role subject for RS256 JWTs of at most five minutes."
+  }
+}
+
+run "stg_outbound_federation" {
+  command = plan
+
+  module {
+    source = "../stg"
+  }
+
+  override_data {
+    target          = module.account_baseline.data.aws_caller_identity.current
+    override_during = plan
+    values          = { account_id = "211307046118" }
+  }
+
+  override_data {
+    target          = module.account_baseline.data.aws_cloudformation_stack.bootstrap
+    override_during = plan
+    values = {
+      parameters = { GitHubOidcProvider = "disabled" }
+      outputs    = { ApplicationRoleBoundaryArn = "arn:aws:iam::211307046118:policy/aiws-stg-siwc-boundary" }
+    }
+  }
+
+  override_resource {
+    target          = module.account_baseline.aws_iam_outbound_web_identity_federation.account[0]
+    override_during = plan
+    values          = { issuer_identifier = "https://stg.tokens.sts.global.api.aws" }
+  }
+
+  assert {
+    condition = (
+      output.outbound_oidc_issuer == "https://stg.tokens.sts.global.api.aws" &&
+      output.proxy_domain.name == "stg-aiws.ikuma.cloud" &&
+      output.jwt_role.audience == "https://${output.proxy_domain.name}"
+    )
+    error_message = "Staging must use its own issuer and audience."
+  }
+}
+
+run "prod_outbound_federation" {
+  command = plan
+
+  module {
+    source = "../prod"
+  }
+
+  override_data {
+    target          = module.account_baseline.data.aws_caller_identity.current
+    override_during = plan
+    values          = { account_id = "722285836028" }
+  }
+
+  override_data {
+    target          = module.account_baseline.data.aws_cloudformation_stack.bootstrap
+    override_during = plan
+    values = {
+      parameters = { GitHubOidcProvider = "disabled" }
+      outputs    = { ApplicationRoleBoundaryArn = "arn:aws:iam::722285836028:policy/aiws-prod-siwc-boundary" }
+    }
+  }
+
+  override_resource {
+    target          = module.account_baseline.aws_iam_outbound_web_identity_federation.account[0]
+    override_during = plan
+    values          = { issuer_identifier = "https://prod.tokens.sts.global.api.aws" }
+  }
+
+  assert {
+    condition = (
+      output.outbound_oidc_issuer == "https://prod.tokens.sts.global.api.aws" &&
+      output.proxy_domain.name == "aiws.ikuma.cloud" &&
+      output.jwt_role.audience == "https://${output.proxy_domain.name}"
+    )
+    error_message = "Production must use its own issuer and audience."
   }
 }
 
@@ -187,12 +389,31 @@ run "streaming_api" {
   }
 
   variables {
-    environment             = "dev"
-    siwc_green_arn          = "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc:green"
-    public_endpoint_enabled = true
-    custom_domain_name      = "dev-aiws.ikuma.cloud"
-    throttling              = { rate = 1, burst = 5 }
-    usage_plan              = { daily_quota = 1000, clients = ["pi", "other"] }
+    environment              = "dev"
+    siwc_green_arn           = "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc:green"
+    public_endpoint_enabled  = true
+    permissions_boundary_arn = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary"
+    custom_domain_name       = "dev-aiws.ikuma.cloud"
+    throttling               = { rate = 1, burst = 5 }
+    usage_plan               = { daily_quota = 1000, clients = ["pi", "other"] }
+  }
+
+  override_resource {
+    target          = aws_iam_role.logs
+    override_during = plan
+    values          = { arn = "arn:aws:iam::741297776677:role/aiws-dev-apigateway-logs" }
+  }
+
+  assert {
+    condition = (
+      aws_iam_role.logs.name == "aiws-dev-apigateway-logs" &&
+      aws_iam_role.logs.permissions_boundary == var.permissions_boundary_arn &&
+      jsondecode(aws_iam_role.logs.assume_role_policy).Statement[0].Principal == { Service = "apigateway.amazonaws.com" } &&
+      aws_iam_role_policy_attachment.logs.role == aws_iam_role.logs.name &&
+      aws_iam_role_policy_attachment.logs.policy_arn == "arn:aws:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs" &&
+      aws_api_gateway_account.logging.cloudwatch_role_arn == aws_iam_role.logs.arn
+    )
+    error_message = "Register the bounded API Gateway logging role for the Region."
   }
 
   override_resource {
@@ -355,12 +576,13 @@ run "disabled_endpoint" {
   }
 
   variables {
-    environment             = "dev"
-    siwc_green_arn          = "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc:green"
-    public_endpoint_enabled = false
-    custom_domain_name      = "dev-aiws.ikuma.cloud"
-    throttling              = { rate = 0.5, burst = 3 }
-    usage_plan              = { daily_quota = 200, clients = ["pi"] }
+    environment              = "dev"
+    siwc_green_arn           = "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc:green"
+    public_endpoint_enabled  = false
+    permissions_boundary_arn = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary"
+    custom_domain_name       = "dev-aiws.ikuma.cloud"
+    throttling               = { rate = 0.5, burst = 3 }
+    usage_plan               = { daily_quota = 200, clients = ["pi"] }
   }
 
   assert {
@@ -386,15 +608,11 @@ run "github_create" {
   command = plan
 
   override_data {
-    target          = data.aws_cloudformation_stack.bootstrap
+    target          = module.account_baseline.data.aws_cloudformation_stack.bootstrap
     override_during = plan
     values = {
       parameters = { GitHubOidcProvider = "create" }
-      outputs = {
-        ProxyDomainName        = "dev-aiws.ikuma.cloud"
-        SiwcRoleBoundaryArn    = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary"
-        TerraformDeployRoleArn = "arn:aws:iam::741297776677:role/aiws-dev-terraform"
-      }
+      outputs    = { ApplicationRoleBoundaryArn = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary" }
     }
   }
 
@@ -408,15 +626,11 @@ run "github_existing" {
   command = plan
 
   override_data {
-    target          = data.aws_cloudformation_stack.bootstrap
+    target          = module.account_baseline.data.aws_cloudformation_stack.bootstrap
     override_during = plan
     values = {
       parameters = { GitHubOidcProvider = "existing" }
-      outputs = {
-        ProxyDomainName        = "dev-aiws.ikuma.cloud"
-        SiwcRoleBoundaryArn    = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary"
-        TerraformDeployRoleArn = "arn:aws:iam::741297776677:role/aiws-dev-terraform"
-      }
+      outputs    = { ApplicationRoleBoundaryArn = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary" }
     }
   }
 
@@ -429,22 +643,13 @@ run "github_existing" {
 run "github_disabled" {
   command = plan
 
-  override_data {
-    target          = data.aws_cloudformation_stack.bootstrap
-    override_during = plan
-    values = {
-      parameters = { GitHubOidcProvider = "disabled" }
-      outputs = {
-        ProxyDomainName        = "dev-aiws.ikuma.cloud"
-        SiwcRoleBoundaryArn    = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary"
-        TerraformDeployRoleArn = "arn:aws:iam::741297776677:role/aiws-dev-terraform"
-      }
-    }
-  }
-
   assert {
-    condition     = output.outbound_oidc_issuer == "https://dev.tokens.sts.global.api.aws"
-    error_message = "Dev must expose the AWS-issued outbound issuer independently of GitHub OIDC."
+    condition = (
+      output.proxy_domain.name == "dev-aiws.ikuma.cloud" && output.proxy_api.invoke_url == null &&
+      output.outbound_oidc_issuer == "https://dev.tokens.sts.global.api.aws" &&
+      output.jwt_role.audience == "https://dev-aiws.ikuma.cloud"
+    )
+    error_message = "Dev must expose the issuer and JWT role independently of GitHub OIDC."
   }
 
   assert {

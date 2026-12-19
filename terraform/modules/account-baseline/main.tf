@@ -6,10 +6,43 @@ terraform {
   }
 }
 
-variable "outbound_identity_federation" {
-  type     = bool
-  default  = false
+variable "environment" {
+  type     = string
   nullable = false
+}
+
+variable "outbound_identity_federation" {
+  description = "Opt into the account-wide issuer and a dedicated JWT role for this proxy."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+data "aws_cloudformation_stack" "bootstrap" {
+  name = "aiws-${var.environment}-bootstrap"
+
+  lifecycle {
+    postcondition {
+      condition     = contains(keys(self.outputs), "ApplicationRoleBoundaryArn")
+      error_message = "The bootstrap stack needs migration. Follow bootstrap/MIGRATE.md before updating the stack to avoid deleting the live domain and certificate."
+    }
+  }
+}
+
+locals {
+  permissions_boundary_arn = data.aws_cloudformation_stack.bootstrap.outputs["ApplicationRoleBoundaryArn"]
+  tags = {
+    Project     = "aiws"
+    Environment = var.environment
+  }
+}
+
+output "permissions_boundary_arn" {
+  value = local.permissions_boundary_arn
+}
+
+output "github_oidc_enabled" {
+  value = data.aws_cloudformation_stack.bootstrap.parameters["GitHubOidcProvider"] != "disabled"
 }
 
 resource "aws_iam_outbound_web_identity_federation" "account" {

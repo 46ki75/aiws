@@ -20,9 +20,9 @@ execution role, and restore the client's Bearer header.
 
 ## First deployment
 
-Update the [dev bootstrap](../../../bootstrap/DEPLOY.md) in account `741297776677`,
-including the [regional logging role check](../../../bootstrap/DEPLOY.md#api-gateway-logging)
-and [DNS setup for `dev-aiws.ikuma.cloud`](../../../bootstrap/DEPLOY.md#proxy-domains).
+[Bootstrap Terraform](../../../bootstrap/DEPLOY.md) in account `741297776677`.
+Before applying Terraform, [check the regional logging role](../../../bootstrap/DEPLOY.md#api-gateway-logging)
+and arrange [DNS validation for `dev-aiws.ikuma.cloud`](../../../bootstrap/DEPLOY.md#proxy-domains).
 Enable GitHub OIDC in the stack to create the separate release role on the next
 Terraform apply. Protect the `aiws-dev` GitHub environment with required reviewers
 and restrict deployments to `main`. Treat release approval as permission to run
