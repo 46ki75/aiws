@@ -40,10 +40,6 @@ mock_provider "aws" {
     defaults        = { id = "abc123" }
   }
 
-  mock_resource "aws_api_gateway_resource" {
-    override_during = plan
-  }
-
   mock_resource "aws_api_gateway_stage" {
     override_during = plan
     defaults = {
@@ -396,6 +392,11 @@ run "streaming_api" {
     custom_domain_name       = "dev-aiws.ikuma.cloud"
     throttling               = { rate = 1, burst = 5 }
     usage_plan               = { daily_quota = 1000, clients = ["pi", "other"] }
+    jwt = {
+      issuer   = "https://dev.tokens.sts.global.api.aws"
+      audience = "https://dev-aiws.ikuma.cloud"
+      subject  = "arn:aws:iam::741297776677:role/aiws-dev-jwt"
+    }
   }
 
   override_resource {
@@ -438,24 +439,6 @@ run "streaming_api" {
     target          = aws_api_gateway_api_key.client["other"]
     override_during = plan
     values          = { id = "other123" }
-  }
-
-  override_resource {
-    target          = aws_api_gateway_resource.endpoint["responses"]
-    override_during = plan
-    values          = { path = "/siwc/api-key/v1/responses" }
-  }
-
-  override_resource {
-    target          = aws_api_gateway_resource.endpoint["messages"]
-    override_during = plan
-    values          = { path = "/siwc/api-key/v1/messages" }
-  }
-
-  override_resource {
-    target          = aws_api_gateway_resource.endpoint["completions"]
-    override_during = plan
-    values          = { path = "/siwc/api-key/v1/chat/completions" }
   }
 
   assert {
@@ -527,43 +510,74 @@ run "streaming_api" {
 
   assert {
     condition = (
-      aws_api_gateway_resource.siwc.path_part == "siwc" &&
-      aws_api_gateway_resource.api_key.parent_id == aws_api_gateway_resource.siwc.id &&
-      aws_api_gateway_resource.api_key.path_part == "api-key" &&
-      aws_api_gateway_resource.v1.parent_id == aws_api_gateway_resource.api_key.id &&
-      aws_api_gateway_resource.v1.path_part == "v1" &&
-      aws_api_gateway_resource.chat.parent_id == aws_api_gateway_resource.v1.id &&
-      aws_api_gateway_resource.chat.path_part == "chat" &&
-      toset(keys(aws_api_gateway_method.siwc)) == toset(["responses", "messages", "completions"]) &&
-      alltrue([for key, route in aws_api_gateway_resource.endpoint :
-        route.path_part == key && route.parent_id == (key == "completions" ? aws_api_gateway_resource.chat.id : aws_api_gateway_resource.v1.id)
+      aws_api_gateway_rest_api.proxy.fail_on_warnings &&
+      aws_api_gateway_rest_api.proxy.put_rest_api_mode == "overwrite" &&
+      aws_api_gateway_deployment.openapi.triggers.siwc == sha256(aws_api_gateway_rest_api.proxy.body) &&
+      jsondecode(aws_api_gateway_rest_api.proxy.body).components.securitySchemes == {
+        api_key = { type = "apiKey", in = "header", name = "x-api-key" }
+        jwt = {
+          type                           = "apiKey"
+          in                             = "header"
+          name                           = "Authorization"
+          "x-amazon-apigateway-authtype" = "jwt"
+          "x-amazon-apigateway-authorizer" = {
+            type = "jwt"
+            jwtConfiguration = {
+              defaultAlgorithms = ["RS256"]
+              issuers = [{
+                issuer    = var.jwt.issuer
+                audiences = [var.jwt.audience]
+                additionalClaims = [{
+                  claimName      = "sub"
+                  format         = "SINGLE_STRING"
+                  required       = true
+                  expectedValues = [var.jwt.subject]
+                }]
+              }]
+            }
+          }
+        }
+      }
+    )
+    error_message = "Require native JWT verification for the environment issuer, audience and exact role subject, separately from API keys."
+  }
+
+  assert {
+    condition = (
+      toset(keys(jsondecode(aws_api_gateway_rest_api.proxy.body).paths)) == toset([
+        "/siwc/api-key/v1/responses", "/siwc/api-key/v1/messages", "/siwc/api-key/v1/chat/completions",
+        "/siwc/jwt/v1/responses", "/siwc/jwt/v1/messages", "/siwc/jwt/v1/chat/completions",
+      ]) &&
+      alltrue([for path, route in jsondecode(aws_api_gateway_rest_api.proxy.body).paths :
+        keys(route) == ["post"] &&
+        (startswith(path, "/siwc/jwt/") ? route.post.security == [{ jwt = [] }] : route.post.security == [{ api_key = [] }]) &&
+        route.post["x-amazon-apigateway-integration"] == {
+          type                 = "aws_proxy"
+          httpMethod           = "POST"
+          responseTransferMode = "STREAM"
+          timeoutInMillis      = 900000
+          passthroughBehavior  = "when_no_match"
+          uri                  = "arn:aws:apigateway:ap-northeast-1:lambda:path/2021-11-15/functions/${var.siwc_green_arn}/response-streaming-invocations"
+        }
       ])
     )
-    error_message = "Expose only the three supported SIWC API-key routes."
+    error_message = "Each of the six POST routes must require exactly its own credential and stream from green."
   }
 
   assert {
-    condition = alltrue([for key, method in aws_api_gateway_method.siwc :
-      method.http_method == "POST" && method.authorization == "NONE" && method.api_key_required &&
-      method.resource_id == aws_api_gateway_resource.endpoint[key].id &&
-      aws_api_gateway_integration.siwc[key].resource_id == method.resource_id &&
-      aws_api_gateway_integration.siwc[key].type == "AWS_PROXY" &&
-      aws_api_gateway_integration.siwc[key].integration_http_method == "POST" &&
-      aws_api_gateway_integration.siwc[key].response_transfer_mode == "STREAM" &&
-      aws_api_gateway_integration.siwc[key].timeout_milliseconds == 900000 &&
-      aws_api_gateway_integration.siwc[key].uri == "arn:aws:apigateway:ap-northeast-1:lambda:path/2021-11-15/functions/${var.siwc_green_arn}/response-streaming-invocations"
-    ])
-    error_message = "All POST routes must require the gateway key and stream from green."
-  }
-
-  assert {
-    condition = alltrue([for key in keys(aws_api_gateway_method.siwc) :
-      aws_lambda_permission.siwc[key].principal == "apigateway.amazonaws.com" &&
-      aws_lambda_permission.siwc[key].action == "lambda:InvokeFunction" &&
-      aws_lambda_permission.siwc[key].function_name == "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc" &&
-      aws_lambda_permission.siwc[key].qualifier == "green" &&
-      aws_lambda_permission.siwc[key].source_arn == "arn:aws:execute-api:ap-northeast-1:741297776677:abc123/dev/POST${aws_api_gateway_resource.endpoint[key].path}"
-    ])
+    condition = (
+      length(aws_lambda_permission.siwc) == 6 &&
+      alltrue([for permission in aws_lambda_permission.siwc :
+        permission.principal == "apigateway.amazonaws.com" &&
+        permission.action == "lambda:InvokeFunction" &&
+        permission.function_name == "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc" &&
+        permission.qualifier == "green"
+      ]) &&
+      toset([for permission in aws_lambda_permission.siwc : permission.source_arn]) == toset([
+        for path in keys(jsondecode(aws_api_gateway_rest_api.proxy.body).paths) :
+        "arn:aws:execute-api:ap-northeast-1:741297776677:abc123/dev/POST${path}"
+      ])
+    )
     error_message = "Only the exact stage, method, and route may invoke the green alias."
   }
 }
@@ -583,11 +597,19 @@ run "disabled_endpoint" {
     custom_domain_name       = "dev-aiws.ikuma.cloud"
     throttling               = { rate = 0.5, burst = 3 }
     usage_plan               = { daily_quota = 200, clients = ["pi"] }
+    jwt = {
+      issuer   = "https://dev.tokens.sts.global.api.aws"
+      audience = "https://dev-aiws.ikuma.cloud"
+      subject  = "arn:aws:iam::741297776677:role/aiws-dev-jwt"
+    }
   }
 
   assert {
     condition = (
       aws_api_gateway_rest_api.proxy.disable_execute_api_endpoint &&
+      one(jsondecode(aws_api_gateway_rest_api.proxy.body).servers)["x-amazon-apigateway-endpoint-configuration"].disableExecuteApiEndpoint &&
+      jsondecode(aws_api_gateway_rest_api.proxy.body)["x-amazon-apigateway-endpoint-access-mode"] == "STRICT" &&
+      jsondecode(aws_api_gateway_rest_api.proxy.body)["x-amazon-apigateway-security-policy"] == "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09" &&
       length(aws_api_gateway_base_path_mapping.proxy) == 0 && output.invoke_url == null &&
       aws_api_gateway_usage_plan.proxy.quota_settings[0].limit == 200 &&
       keys(aws_api_gateway_api_key.client) == ["pi"] &&

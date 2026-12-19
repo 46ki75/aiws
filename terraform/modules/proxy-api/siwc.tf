@@ -8,78 +8,96 @@ variable "siwc_green_arn" {
   }
 }
 
+variable "jwt" {
+  type     = object({ issuer = string, audience = string, subject = string })
+  nullable = false
+
+  validation {
+    condition = (
+      startswith(var.jwt.issuer, "https://") &&
+      var.jwt.audience == "https://${var.custom_domain_name}" &&
+      endswith(var.jwt.subject, ":role/aiws-${var.environment}-jwt")
+    )
+    error_message = "Use this environment's outbound issuer, proxy origin and JWT role ARN."
+  }
+}
+
 data "aws_region" "current" {}
 
-resource "aws_api_gateway_resource" "siwc" {
-  rest_api_id = aws_api_gateway_rest_api.proxy.id
-  parent_id   = aws_api_gateway_rest_api.proxy.root_resource_id
-  path_part   = "siwc"
-}
-
-resource "aws_api_gateway_resource" "api_key" {
-  rest_api_id = aws_api_gateway_rest_api.proxy.id
-  parent_id   = aws_api_gateway_resource.siwc.id
-  path_part   = "api-key"
-}
-
-resource "aws_api_gateway_resource" "v1" {
-  rest_api_id = aws_api_gateway_rest_api.proxy.id
-  parent_id   = aws_api_gateway_resource.api_key.id
-  path_part   = "v1"
-}
-
-resource "aws_api_gateway_resource" "chat" {
-  rest_api_id = aws_api_gateway_rest_api.proxy.id
-  parent_id   = aws_api_gateway_resource.v1.id
-  path_part   = "chat"
-}
-
-resource "aws_api_gateway_resource" "endpoint" {
-  for_each = {
-    responses   = aws_api_gateway_resource.v1.id
-    messages    = aws_api_gateway_resource.v1.id
-    completions = aws_api_gateway_resource.chat.id
+locals {
+  siwc_endpoints = {
+    responses   = "responses"
+    messages    = "messages"
+    completions = "chat/completions"
   }
 
-  rest_api_id = aws_api_gateway_rest_api.proxy.id
-  parent_id   = each.value
-  path_part   = each.key
-}
+  # Keep the existing API-key permission addresses when adding JWT methods.
+  siwc_routes = merge(
+    { for key, endpoint in local.siwc_endpoints : key => {
+      path   = "/siwc/api-key/v1/${endpoint}"
+      scheme = "api_key"
+    } },
+    { for key, endpoint in local.siwc_endpoints : "jwt-${key}" => {
+      path   = "/siwc/jwt/v1/${endpoint}"
+      scheme = "jwt"
+    } },
+  )
 
-resource "aws_api_gateway_method" "siwc" {
-  for_each = aws_api_gateway_resource.endpoint
+  security_schemes = {
+    api_key = { type = "apiKey", in = "header", name = "x-api-key" }
+    # REST imports use OpenAPI's apiKey header shape even for a native JWT authorizer.
+    jwt = {
+      type                           = "apiKey"
+      in                             = "header"
+      name                           = "Authorization"
+      "x-amazon-apigateway-authtype" = "jwt"
+      "x-amazon-apigateway-authorizer" = {
+        type = "jwt"
+        jwtConfiguration = {
+          defaultAlgorithms = ["RS256"]
+          issuers = [{
+            issuer    = var.jwt.issuer
+            audiences = [var.jwt.audience]
+            # The account-wide issuer can mint tokens for other IAM principals too.
+            additionalClaims = [{
+              claimName      = "sub"
+              format         = "SINGLE_STRING"
+              required       = true
+              expectedValues = [var.jwt.subject]
+            }]
+          }]
+        }
+      }
+    }
+  }
 
-  rest_api_id = aws_api_gateway_rest_api.proxy.id
-  resource_id = each.value.id
-  http_method = "POST"
-
-  # These routes accept only the usage-plan key, not a JWT or a proxy secret.
-  authorization    = "NONE"
-  api_key_required = true
-}
-
-resource "aws_api_gateway_integration" "siwc" {
-  for_each = aws_api_gateway_method.siwc
-
-  rest_api_id             = aws_api_gateway_rest_api.proxy.id
-  resource_id             = each.value.resource_id
-  http_method             = each.value.http_method
-  type                    = "AWS_PROXY"
-  integration_http_method = "POST"
-  response_transfer_mode  = "STREAM"
-  timeout_milliseconds    = 900000
-  uri                     = "arn:aws:apigateway:${data.aws_region.current.region}:lambda:path/2021-11-15/functions/${var.siwc_green_arn}/response-streaming-invocations"
+  siwc_paths = {
+    for route in local.siwc_routes : route.path => {
+      post = {
+        security  = [{ (route.scheme) = [] }]
+        responses = { "200" = { description = "Streaming inference response" } }
+        "x-amazon-apigateway-integration" = {
+          type                 = "aws_proxy"
+          httpMethod           = "POST"
+          responseTransferMode = "STREAM"
+          timeoutInMillis      = 900000
+          passthroughBehavior  = "when_no_match"
+          uri                  = "arn:aws:apigateway:${data.aws_region.current.region}:lambda:path/2021-11-15/functions/${var.siwc_green_arn}/response-streaming-invocations"
+        }
+      }
+    }
+  }
 }
 
 resource "aws_lambda_permission" "siwc" {
-  for_each = aws_api_gateway_method.siwc
+  for_each = local.siwc_routes
 
   statement_id_prefix = "AllowApiGateway-${each.key}-"
   action              = "lambda:InvokeFunction"
   principal           = "apigateway.amazonaws.com"
   function_name       = trimsuffix(var.siwc_green_arn, ":green")
   qualifier           = "green"
-  source_arn          = "${aws_api_gateway_stage.proxy.execution_arn}/${each.value.http_method}${aws_api_gateway_resource.endpoint[each.key].path}"
+  source_arn          = "${aws_api_gateway_stage.proxy.execution_arn}/POST${each.value.path}"
 
   # Don't allow the first invocation before the stage throttle is configured.
   depends_on = [aws_api_gateway_method_settings.defaults]

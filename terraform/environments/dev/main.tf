@@ -35,6 +35,11 @@ module "proxy_api" {
   permissions_boundary_arn = module.account_baseline.permissions_boundary_arn
   throttling               = { rate = 1, burst = 5 }
   usage_plan               = { daily_quota = 1000, clients = ["pi"] }
+  jwt = {
+    issuer   = module.account_baseline.outbound_oidc_issuer
+    audience = module.account_baseline.jwt_role.audience
+    subject  = module.account_baseline.jwt_role.arn
+  }
 }
 
 output "outbound_oidc_issuer" {

@@ -8,7 +8,30 @@ use serde_json::json;
 
 use super::*;
 
-fn event(path: &str, source_ip: Option<&str>) -> Result<LambdaRequest> {
+fn key_event(path: &str, source_ip: Option<&str>) -> Result<LambdaRequest> {
+    rest_event(path, source_ip, Some("pi"), json!(null))
+}
+
+fn jwt_event(path: &str, source_ip: Option<&str>) -> Result<LambdaRequest> {
+    rest_event(
+        path,
+        source_ip,
+        None,
+        json!({"claims": {
+            "sub": "arn:aws:iam::741297776677:role/aiws-dev-jwt",
+            "aud": "https://dev-aiws.ikuma.cloud",
+            "iat": 1700000000,
+            "https://sts.amazonaws.com/": {"aws_account": "741297776677"}
+        }}),
+    )
+}
+
+fn rest_event(
+    path: &str,
+    source_ip: Option<&str>,
+    key_id: Option<&str>,
+    authorizer: serde_json::Value,
+) -> Result<LambdaRequest> {
     let event = json!({
         "path": path,
         "httpMethod": "POST",
@@ -21,7 +44,12 @@ fn event(path: &str, source_ip: Option<&str>) -> Result<LambdaRequest> {
         "queryStringParameters": {"beta": "true"},
         "requestContext": {
             "stage": "dev", "httpMethod": "POST",
-            "identity": {"sourceIp": source_ip, "apiKey": "synthetic-gateway-key", "apiKeyId": "pi"}
+            "authorizer": authorizer,
+            "identity": {
+                "sourceIp": source_ip,
+                "apiKey": key_id.map(|_| "synthetic-gateway-key"),
+                "apiKeyId": key_id
+            }
         },
         "isBase64Encoded": true,
         "body": "e30="
@@ -54,27 +82,31 @@ async fn streams_the_first_event_before_the_response_finishes() -> Result<()> {
             )
         }),
     );
-    let service = service_fn(move |request| handle(router.clone(), request));
-    let invocation = LambdaEvent::new(
-        event("/siwc/api-key/v1/responses", Some("2001:db8::1"))?,
-        Default::default(),
-    );
-    tokio::time::timeout(Duration::from_secs(2), async {
-        let mut response = StreamAdapter::from(service).oneshot(invocation).await?;
-        assert_eq!(response.metadata_prelude.status_code, StatusCode::OK);
-        assert_eq!(
-            response.metadata_prelude.headers[header::CONTENT_TYPE],
-            "text/event-stream"
-        );
-        let data = response
-            .stream
-            .next()
-            .await
-            .context("missing SSE event")??;
-        assert_eq!(data, "data: first\n\n");
-        Ok(())
-    })
-    .await?
+    let source = Some("2001:db8::1");
+    for event in [
+        key_event("/siwc/api-key/v1/responses", source)?,
+        jwt_event("/siwc/jwt/v1/responses", source)?,
+    ] {
+        let service = service_fn(|request| handle(router.clone(), request));
+        let invocation = LambdaEvent::new(event, Default::default());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let mut response = StreamAdapter::from(service).oneshot(invocation).await?;
+            assert_eq!(response.metadata_prelude.status_code, StatusCode::OK);
+            assert_eq!(
+                response.metadata_prelude.headers[header::CONTENT_TYPE],
+                "text/event-stream"
+            );
+            let data = response
+                .stream
+                .next()
+                .await
+                .context("missing SSE event")??;
+            assert_eq!(data, "data: first\n\n");
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+    }
+    Ok(())
 }
 
 #[tokio::test]
@@ -87,7 +119,7 @@ async fn never_uses_forwarded_headers_as_the_client_address() -> Result<()> {
         }),
     );
     for source in [None, Some("192.0.2.2, 192.0.2.3")] {
-        let request = event("/siwc/api-key/v1/messages", source)?.into();
+        let request = key_event("/siwc/api-key/v1/messages", source)?.into();
         assert_eq!(
             handle(router.clone(), request).await?.status(),
             StatusCode::NO_CONTENT
@@ -97,19 +129,23 @@ async fn never_uses_forwarded_headers_as_the_client_address() -> Result<()> {
 }
 
 #[tokio::test]
-async fn gateway_key_alone_reaches_input_validation_on_all_routes() -> Result<()> {
+async fn each_gateway_credential_alone_reaches_input_validation_on_its_routes() -> Result<()> {
     let proxy = aiws_siwc::InferenceProxy::for_gateway(Some("upstream")).await?;
     for (route, status) in [
         ("responses", StatusCode::UNPROCESSABLE_ENTITY),
         ("messages", StatusCode::BAD_REQUEST),
         ("chat/completions", StatusCode::BAD_REQUEST),
     ] {
-        let mut request: Request = event(&format!("/siwc/api-key/v1/{route}"), None)?.into();
-        request.headers_mut().remove(header::AUTHORIZATION);
-        // Deliberately malformed so no inference can run.
-        *request.body_mut() = lambda_http::Body::Text("[]".into());
-        let response = handle(proxy.router(), request).await?;
-        assert_eq!(response.status(), status, "{route}");
+        let mut key: Request = key_event(&format!("/siwc/api-key/v1/{route}"), None)?.into();
+        key.headers_mut().remove(header::AUTHORIZATION);
+        let mut jwt: Request = jwt_event(&format!("/siwc/jwt/v1/{route}"), None)?.into();
+        jwt.headers_mut().remove("x-api-key");
+        for mut request in [key, jwt] {
+            // Deliberately malformed so no inference can run.
+            *request.body_mut() = lambda_http::Body::Text("[]".into());
+            let response = handle(proxy.router(), request).await?;
+            assert_eq!(response.status(), status, "{route}");
+        }
     }
     Ok(())
 }
@@ -125,13 +161,8 @@ async fn headers_cannot_replace_the_gateway_key_id() -> Result<()> {
         ("responses", Some(" ")),
         ("responses", Some("-")),
     ] {
-        let mut request: Request = event(&format!("/siwc/api-key/v1/{route}"), None)?.into();
-        let Some(RequestContext::ApiGatewayV1(context)) =
-            request.extensions_mut().get_mut::<RequestContext>()
-        else {
-            anyhow::bail!("missing REST context")
-        };
-        context.identity.api_key_id = id.map(str::to_owned);
+        let mut request: Request =
+            rest_event(&format!("/siwc/api-key/v1/{route}"), None, id, json!(null))?.into();
         request.headers_mut().insert("x-api-key-id", "pi".parse()?);
         *request.body_mut() = lambda_http::Body::Text("[]".into());
         let response = handle(proxy.router(), request).await?;
@@ -145,14 +176,45 @@ async fn headers_cannot_replace_the_gateway_key_id() -> Result<()> {
 }
 
 #[tokio::test]
+async fn credentials_cannot_cross_between_routes() -> Result<()> {
+    let proxy = aiws_siwc::InferenceProxy::for_gateway(Some("upstream")).await?;
+    for (scheme, key_id, authorizer) in [
+        (
+            "api-key",
+            None,
+            json!({"claims":{"sub":"arn:aws:iam::741297776677:role/aiws-dev-jwt"}}),
+        ),
+        ("jwt", Some("pi"), json!(null)),
+        ("jwt", None, json!(null)),
+        ("jwt", None, json!({"claims":{}})),
+        ("jwt", None, json!({"jwt":{"claims":{"sub":"role"}}})),
+        ("jwt", None, json!({"claims":{"sub":" "}})),
+        ("jwt", None, json!({"claims":{"sub":["role"]}})),
+        ("jwt", None, json!({"sub":"untrusted"})),
+    ] {
+        let mut request: Request = rest_event(
+            &format!("/siwc/{scheme}/v1/responses"),
+            None,
+            key_id,
+            authorizer,
+        )?
+        .into();
+        *request.body_mut() = lambda_http::Body::Text("[]".into());
+        let response = handle(proxy.router(), request).await?;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{scheme}");
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn rejects_other_authentication_paths_before_routing() -> Result<()> {
     let router = Router::new().fallback(|| async { StatusCode::OK });
     for path in [
         "/v1/responses",
-        "/siwc/jwt/v1/responses",
+        "/siwc/jwt-extra/v1/responses",
         "/siwc/api-key-extra/v1/responses",
     ] {
-        let response = handle(router.clone(), event(path, None)?.into()).await?;
+        let response = handle(router.clone(), key_event(path, None)?.into()).await?;
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
     Ok(())

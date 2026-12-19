@@ -11,12 +11,22 @@ Its public endpoint is disabled by default.
 Keep the endpoint disabled during migration. [Sign in with ChatGPT](#sign-in-with-chatgpt)
 if needed, then [release](#deploy-or-roll-back) the new Lambda **before** updating
 bootstrap and applying Terraform. Both IAM changes remove access to the old proxy
-secret. Terraform does not update existing Lambda code. Verify that the deployed
-stage requires a key on all three methods before enabling access.
+secret. Terraform does not update existing Lambda code.
 
 Keep the old parameter for rollback. To roll back to a two-credential version,
 first restore its SSM read permission in both the bootstrap boundary and the
 execution role, and restore the client's Bearer header.
+
+## Add JWT routes to an existing API
+
+Keep public access disabled. [Release the dual-route Lambda](#deploy-or-roll-back)
+to `green` before applying the dev Terraform plan. Check that the [OpenAPI
+definition](../proxy-api/siwc.tf) includes every intended route: the import
+**overwrites** the REST API definition. The [migration](../proxy-api/migration.tf)
+removes the old route resources from Terraform state without deleting them
+separately. It keeps the previous deployment in AWS as an unmanaged rollback
+snapshot. Record its ID before applying. The stage and usage-plan keys should
+not be replaced.
 
 ## First deployment
 
@@ -38,7 +48,7 @@ rustup toolchain install --no-self-update
 [Sign in with ChatGPT](#sign-in-with-chatgpt) to set the upstream access token.
 Never pass it to Terraform, GitHub Actions, or inference clients.
 
-Dev uses shared concurrency while the quota request is pending. Select the
+Dev uses shared concurrency by default. Select the
 [shared Terraform role](../../../bootstrap/DEPLOY.md#run-terraform-locally) and
 run these commands from the repository root. Verify that the ARN identifies
 `assumed-role/aiws-dev-terraform/` in the dev account.
@@ -76,20 +86,33 @@ Repeat the task when the access token expires. There is no automatic refresh or
 conversation history yet. Lambda loads the token at cold start; warm instances
 keep their previous value. Rolling back a release does not roll back secrets.
 
+## Client authentication
+
+Both prefixes accept streaming POST requests at `/v1/responses`, `/v1/messages`
+and `/v1/chat/completions`. Choose one credential per request:
+
+| Prefix | Header | API Gateway check |
+| --- | --- | --- |
+| `/siwc/jwt` | `Authorization: Bearer <JWT>` | [Native REST JWT authorizer](https://docs.aws.amazon.com/apigateway/latest/developerguide/rest-api-jwt-authorizer.html): dev issuer, RS256, dev origin as audience and exact `aiws-dev-jwt` role ARN as `sub` |
+| `/siwc/api-key` | `X-API-Key: <gateway key>` | Active key on the stage's usage plan |
+
+[Request a five-minute JWT](../account-baseline/DEPLOY.md#request-a-proxy-jwt)
+with the dev JWT role, not the Terraform role. JWT requests do not consume a
+key's daily quota. On both prefixes, the stage throttles each method at 1 request
+per second with a burst of 5, shared across clients.
+
+Lambda requires the route's [authorizer subject](https://docs.aws.amazon.com/apigateway/latest/developerguide/rest-api-jwt-authorizer-claims.html)
+or key ID in the REST request context and strips both credential headers and the
+context before routing. Restrict direct Lambda invocation: a caller with invoke
+permission can supply that context.
+
 ## Client keys and usage
 
 The [dev root](../../environments/dev/main.tf) lists client names under
 `usage_plan.clients`. Each gets a generated gateway key and a separate quota of
-1,000 requests per day across all three routes. The stage also throttles each
-method at 1 request per second with a burst of 5, shared across clients.
+1,000 requests per day across the three API-key routes.
 [These limits are best effort](https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-api-usage-plans.html),
 not ceilings on simultaneous streams, inference tokens, or cost.
-
-Send `X-API-Key: <gateway key>` on every `/siwc/api-key` request. No Bearer
-token is required. API Gateway checks the key; Lambda requires its ID in the
-REST request context and strips client credentials before routing. Restrict
-direct Lambda invocation: an IAM caller with invoke permission can supply
-that context. The `/siwc/jwt` routes are not configured.
 
 **Anyone with a valid key can use all three routes.** [AWS advises against
 using usage-plan keys alone for access control](https://docs.aws.amazon.com/apigateway/latest/developerguide/api-gateway-api-usage-plans.html#apigateway-usage-plans-best-practices).
@@ -137,13 +160,22 @@ method metrics and execution logging stay off.
 
 ## Enable the dev endpoint
 
-Before enabling public access, check the available concurrency:
+Before enabling public access, check the deployed methods and available concurrency:
 
 ```sh
-aws lambda get-account-settings --region ap-northeast-1 --query AccountLimit.UnreservedConcurrentExecutions
+export AWS_REGION=ap-northeast-1
+id=$(terraform -chdir=terraform/environments/dev output -json proxy_api | jq -er .rest_api_id)
+deployment=$(aws apigateway get-stage --rest-api-id "$id" --stage-name dev --query deploymentId --output text)
+aws apigateway get-deployment --rest-api-id "$id" --deployment-id "$deployment" \
+  --embed apisummary --query apiSummary --output json
+aws lambda get-account-settings --query AccountLimit.UnreservedConcurrentExecutions
 ```
 
-Once the result is at least 120, uncomment `reserved_concurrent_executions = 20`
+Expect three `/siwc/jwt` POST methods with `authorizationType: JWT` and no
+key requirement, and three `/siwc/api-key` POST methods with `authorizationType: NONE`
+and `apiKeyRequired: true`.
+
+Once concurrency is at least 120, uncomment `reserved_concurrent_executions = 20`
 in the dev root, then review and apply the plan. The limit covers both aliases
 together. [Lambda requires 100 executions to remain unreserved](https://docs.aws.amazon.com/lambda/latest/dg/configuration-concurrency.html).
 
@@ -153,18 +185,22 @@ the domain root to the same stage. `invoke_url` returns `https://dev-aiws.ikuma.
 without a `/dev` prefix. Setting the flag to `false` removes the mapping and
 disables the stage URL without deleting the domain or certificate.
 
-Test with a JSON array so a valid key reaches request validation without
-starting inference:
+With a [gateway key](#client-keys-and-usage) and [fresh JWT](../account-baseline/DEPLOY.md#request-a-proxy-jwt),
+test with a JSON array to reach request validation without starting inference:
 
 ```sh
 url=$(terraform -chdir=terraform/environments/dev output -json proxy_api | jq -er .invoke_url)
 curl -i --json '[]' "$url/siwc/api-key/v1/responses"
 printf 'X-API-Key: %s\n' "$AIWS_GATEWAY_KEY" | curl -i -H @- --json '[]' "$url/siwc/api-key/v1/responses"
+curl -i --json '[]' "$url/siwc/jwt/v1/responses"
+curl -i -H 'Authorization: Bearer invalid' --json '[]' "$url/siwc/jwt/v1/responses"
+printf 'Authorization: Bearer %s\n' "$jwt" | curl -i -H @- --json '[]' "$url/siwc/jwt/v1/responses"
+unset jwt
 ```
 
-Expect `403` from API Gateway without a key, then `422` from the Responses
-handler with a valid key. The same test with a valid key returns `400` on
-`/siwc/api-key/v1/chat/completions` and `/siwc/api-key/v1/messages`.
+Expect `403` without a key and `401` for a missing or malformed JWT. A signed
+JWT with the wrong subject gets `403`. With the matching credential, expect
+`422` for Responses and `400` for Chat Completions or Messages on either prefix.
 
 ## Configure Pi
 
@@ -173,14 +209,25 @@ Copy [the example models.json](../../../examples/pi/models.json) to
 `aiws-dev-siwc` entry into `providers`. Choose a model available to your
 ChatGPT account.
 
-Before sending credentials, verify that `baseUrl` matches the [enabled dev
-`invoke_url`](#enable-the-dev-endpoint) followed by `/siwc/api-key`. Pi's
-Anthropic Messages client appends `/v1/messages` itself.
+Set `baseUrl` to the [enabled dev origin](#enable-the-dev-endpoint) plus the
+chosen prefix. Pi's Anthropic Messages client appends `/v1/messages` and sends
+`apiKey` as `X-API-Key`. Remove old `authHeader` and `headers` settings first:
 
-Export [the gateway key](#client-keys-and-usage) as `AIWS_GATEWAY_KEY` in the
-shell that launches Pi. The Messages client sends `apiKey` as `X-API-Key`.
-If upgrading the example, replace the provider entry rather than keeping the
-old `authHeader` and `headers` fields.
+- **API key:** use `/siwc/api-key`, set `apiKey` to `$AIWS_GATEWAY_KEY` and
+  [export the key](#client-keys-and-usage) before launching Pi.
+- **JWT:** configure the [dev JWT profile](../account-baseline/DEPLOY.md#request-a-proxy-jwt)
+  and sign in to its SSO source. Replace these provider fields to request a
+  fresh token per call. The placeholder keeps the JWT out of `X-API-Key`.
+
+```json
+{
+  "baseUrl": "https://dev-aiws.ikuma.cloud/siwc/jwt",
+  "apiKey": "unused",
+  "headers": {
+    "Authorization": "!aws sts get-web-identity-token --profile aiws-dev-jwt --region ap-northeast-1 --audience https://dev-aiws.ikuma.cloud --signing-algorithm RS256 --duration-seconds 300 --query \"join(' ', ['Bearer', WebIdentityToken])\" --output text"
+  }
+}
+```
 
 ```sh
 pi --list-models aiws-dev-siwc
@@ -189,7 +236,21 @@ pi --model aiws-dev-siwc/gpt-6.3-astra
 
 ## Deploy or roll back
 
-Run **Actions → Release SIWC → Run workflow** on `main`:
+To deploy from the repository root, merge the release changes into `main`,
+update your checkout, and sign in to GitHub CLI with Actions write access:
+
+```sh
+mise install gh
+mise run --silent siwc:deploy:dev
+```
+
+The task checks for uncommitted release files and verifies that `HEAD` matches
+GitHub's `main`. It starts [Release SIWC](https://github.com/46ki75/aiws/actions/workflows/release-siwc.yml),
+which builds the remote commit, not a local ZIP. Check the run's commit, approve
+`aiws-dev` if required, and wait for `green` to be updated before applying
+Terraform. The task does not wait for the workflow or apply Terraform.
+
+To deploy or roll back from GitHub, run **Actions → Release SIWC → Run workflow** on `main`:
 
 - **deploy** builds and checks the selected commit, then publishes the ZIP.
 - **rollback** skips the build. Enter the previous green version number from the

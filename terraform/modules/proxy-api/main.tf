@@ -32,6 +32,9 @@ variable "throttling" {
 }
 
 locals {
+  api_name             = "aiws-${var.environment}-proxy"
+  security_policy      = "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09"
+  endpoint_access_mode = "STRICT"
   tags = {
     Project     = "aiws"
     Environment = var.environment
@@ -39,19 +42,38 @@ locals {
 }
 
 resource "aws_api_gateway_rest_api" "proxy" {
-  name                         = "aiws-${var.environment}-proxy"
+  name                         = local.api_name
   api_key_source               = "HEADER"
   disable_execute_api_endpoint = !var.public_endpoint_enabled
-  security_policy              = "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09"
-  endpoint_access_mode         = "STRICT"
+  security_policy              = local.security_policy
+  endpoint_access_mode         = local.endpoint_access_mode
   tags                         = local.tags
 
   endpoint_configuration {
     types = ["REGIONAL"]
   }
+
+  # Provider 6.75.0 lacks REST jwtConfiguration. Keep all methods in one
+  # definition so an import cannot drop one set of routes or retain stale ones.
+  put_rest_api_mode = "overwrite"
+  fail_on_warnings  = true
+  body = jsonencode({
+    openapi = "3.0.1"
+    info    = { title = local.api_name, version = "1" }
+    servers = [{
+      url = "https://${var.custom_domain_name}"
+      "x-amazon-apigateway-endpoint-configuration" = {
+        disableExecuteApiEndpoint = !var.public_endpoint_enabled
+      }
+    }]
+    "x-amazon-apigateway-security-policy"      = local.security_policy
+    "x-amazon-apigateway-endpoint-access-mode" = local.endpoint_access_mode
+    components                                 = { securitySchemes = local.security_schemes }
+    paths                                      = local.siwc_paths
+  })
 }
 
-resource "aws_api_gateway_deployment" "proxy" {
+resource "aws_api_gateway_deployment" "openapi" {
   rest_api_id = aws_api_gateway_rest_api.proxy.id
 
   # Deploy changes to the REST snapshot, not stage throttles or alias promotions.
@@ -62,17 +84,7 @@ resource "aws_api_gateway_deployment" "proxy" {
       aws_api_gateway_rest_api.proxy.security_policy,
       aws_api_gateway_rest_api.proxy.endpoint_access_mode,
     ]))
-    siwc = sha256(jsonencode([for key, integration in aws_api_gateway_integration.siwc : [
-      aws_api_gateway_resource.endpoint[key].path,
-      aws_api_gateway_method.siwc[key].authorization,
-      aws_api_gateway_method.siwc[key].api_key_required,
-      integration.http_method,
-      integration.integration_http_method,
-      integration.type,
-      integration.uri,
-      integration.response_transfer_mode,
-      integration.timeout_milliseconds,
-    ]]))
+    siwc = sha256(aws_api_gateway_rest_api.proxy.body)
   }
 
   lifecycle {
@@ -89,7 +101,7 @@ resource "aws_cloudwatch_log_group" "access" {
 
 resource "aws_api_gateway_stage" "proxy" {
   rest_api_id   = aws_api_gateway_rest_api.proxy.id
-  deployment_id = aws_api_gateway_deployment.proxy.id
+  deployment_id = aws_api_gateway_deployment.openapi.id
   stage_name    = var.environment
   tags          = local.tags
   depends_on    = [aws_api_gateway_account.logging]

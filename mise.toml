@@ -17,6 +17,7 @@ cargo-lambda = "github:cargo-lambda/cargo-lambda"
 "github:jdx/jactionlint" = "2.7.2"
 # Select the standalone CLI archives, not the Linux Python wheels.
 cargo-lambda = { version = "1.9.2", matching = "cargo-lambda-v" }
+gh = "2.106.1"
 python = "3.14.11"
 terraform = "1.17.3"
 uv = "0.14.0"
@@ -26,6 +27,28 @@ zig = "0.17.1"
 description = "Sign in with ChatGPT and overwrite the dev SIWC access token in SSM"
 raw = true
 run = "python scripts/login_siwc.py"
+
+[tasks."siwc:deploy:dev"]
+description = "Dispatch Release SIWC on GitHub main to deploy the dev Lambda"
+raw = true
+run = '''
+set -eu
+repo=46ki75/aiws
+changes=$(git status --porcelain -- crates Cargo.toml Cargo.lock rust-toolchain.toml \
+  mise.toml mise.lock scripts .github/workflows/release-siwc.yml)
+if [ -n "$changes" ]; then
+  echo "Release SIWC builds GitHub main, not local changes. Commit or stash these files first:" >&2
+  echo "$changes" >&2
+  exit 1
+fi
+head=$(git rev-parse HEAD)
+main=$(gh api "repos/$repo/git/ref/heads/main" --jq .object.sha)
+if [ "$head" != "$main" ]; then
+  echo "Local HEAD differs from $repo main. Merge your changes and check out the updated main first." >&2
+  exit 1
+fi
+gh workflow run release-siwc.yml --repo "$repo" --ref main -f operation=deploy
+'''
 
 [tasks."rust:build:lambda"]
 description = "Package aiws-siwc-lambda for ARM64 Lambda without deploying"

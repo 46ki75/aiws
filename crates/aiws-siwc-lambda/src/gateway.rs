@@ -29,14 +29,25 @@ pub(super) async fn handle(router: Router, mut request: Request) -> Result<Respo
     }
 
     // lambda_http adds the deployment stage to the URI, but not to the event path.
-    let Some(path) = request
+    let Some((scheme, path)) = request
         .raw_http_path()
-        .strip_prefix("/siwc/api-key")
-        .filter(|path| path.starts_with('/'))
+        .strip_prefix("/siwc/")
+        .and_then(|path| path.split_once('/'))
     else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
-    let mut uri = path.to_owned();
+    // REST API authorizer claims are under authorizer.claims, not HTTP API's jwt.claims.
+    // API Gateway enforces the exact role ARN before forwarding a JWT request.
+    let identity = match scheme {
+        "api-key" => context.identity.api_key_id.as_deref(),
+        "jwt" => context
+            .authorizer
+            .fields
+            .get("claims")
+            .and_then(|claims| claims["sub"].as_str()),
+        _ => return Ok(StatusCode::NOT_FOUND.into_response()),
+    };
+    let mut uri = format!("/{path}");
     if let Some(query) = request.uri().query() {
         uri.push('?');
         uri.push_str(query);
@@ -46,8 +57,7 @@ pub(super) async fn handle(router: Router, mut request: Request) -> Result<Respo
     };
     *request.uri_mut() = uri;
 
-    // Only trust the gateway's key ID on methods that require a usage-plan key.
-    if let Some(id) = context.identity.api_key_id.as_deref().map(str::trim)
+    if let Some(id) = identity.map(str::trim)
         && !matches!(id, "" | "-")
     {
         request
