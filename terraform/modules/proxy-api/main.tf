@@ -12,8 +12,9 @@ variable "environment" {
 }
 
 variable "public_endpoint_enabled" {
-  type     = bool
-  nullable = false
+  description = "Serve the stage at the custom domain root. The default execute-api endpoint stays disabled."
+  type        = bool
+  nullable    = false
 }
 
 variable "custom_domain_name" {
@@ -44,7 +45,7 @@ locals {
 resource "aws_api_gateway_rest_api" "proxy" {
   name                         = local.api_name
   api_key_source               = "HEADER"
-  disable_execute_api_endpoint = !var.public_endpoint_enabled
+  disable_execute_api_endpoint = true
   security_policy              = local.security_policy
   endpoint_access_mode         = local.endpoint_access_mode
   tags                         = local.tags
@@ -63,7 +64,7 @@ resource "aws_api_gateway_rest_api" "proxy" {
     servers = [{
       url = "https://${var.custom_domain_name}"
       "x-amazon-apigateway-endpoint-configuration" = {
-        disableExecuteApiEndpoint = !var.public_endpoint_enabled
+        disableExecuteApiEndpoint = true
       }
     }]
     "x-amazon-apigateway-security-policy"      = local.security_policy
@@ -122,12 +123,14 @@ resource "aws_api_gateway_stage" "proxy" {
 }
 
 resource "aws_api_gateway_base_path_mapping" "proxy" {
-  # Disabling execute-api alone does not block requests through a custom domain.
   count = var.public_endpoint_enabled ? 1 : 0
 
   domain_name = var.custom_domain_name
   api_id      = aws_api_gateway_rest_api.proxy.id
   stage_name  = aws_api_gateway_stage.proxy.stage_name
+
+  # Do not accept traffic before the throttles, invocation grants and keys are ready.
+  depends_on = [aws_lambda_permission.siwc, aws_api_gateway_usage_plan_key.client]
 }
 
 resource "aws_api_gateway_method_settings" "defaults" {

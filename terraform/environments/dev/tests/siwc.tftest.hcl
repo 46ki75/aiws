@@ -445,7 +445,8 @@ run "streaming_api" {
     condition = (
       aws_api_gateway_rest_api.proxy.endpoint_configuration[0].types == tolist(["REGIONAL"]) &&
       aws_api_gateway_rest_api.proxy.endpoint_access_mode == "STRICT" &&
-      !aws_api_gateway_rest_api.proxy.disable_execute_api_endpoint &&
+      aws_api_gateway_rest_api.proxy.disable_execute_api_endpoint &&
+      one(jsondecode(aws_api_gateway_rest_api.proxy.body).servers)["x-amazon-apigateway-endpoint-configuration"].disableExecuteApiEndpoint &&
       aws_api_gateway_stage.proxy.stage_name == "dev" &&
       one(aws_api_gateway_base_path_mapping.proxy).domain_name == "dev-aiws.ikuma.cloud" &&
       one(aws_api_gateway_base_path_mapping.proxy).api_id == aws_api_gateway_rest_api.proxy.id &&
@@ -453,7 +454,7 @@ run "streaming_api" {
       one(aws_api_gateway_base_path_mapping.proxy).base_path == null &&
       output.invoke_url == "https://dev-aiws.ikuma.cloud"
     )
-    error_message = "Map the domain root to the Regional dev stage without replacing the existing stage URL."
+    error_message = "Map the domain root to the Regional dev stage without enabling the execute-api URL."
   }
 
   assert {
@@ -667,11 +668,12 @@ run "github_disabled" {
 
   assert {
     condition = (
-      output.proxy_domain.name == "dev-aiws.ikuma.cloud" && output.proxy_api.invoke_url == null &&
+      output.proxy_domain.name == "dev-aiws.ikuma.cloud" &&
+      output.proxy_api.invoke_url == "https://dev-aiws.ikuma.cloud" &&
       output.outbound_oidc_issuer == "https://dev.tokens.sts.global.api.aws" &&
       output.jwt_role.audience == "https://dev-aiws.ikuma.cloud"
     )
-    error_message = "Dev must expose the issuer and JWT role independently of GitHub OIDC."
+    error_message = "Dev must use the custom domain as its invoke URL and JWT audience independently of GitHub OIDC."
   }
 
   assert {

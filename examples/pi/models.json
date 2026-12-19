@@ -2,9 +2,12 @@
   "$schema": "https://pi.dev/schemas/models.schema.json",
   "providers": {
     "aiws-dev-siwc": {
-      "baseUrl": "https://dev-aiws.ikuma.cloud/siwc/api-key",
+      "baseUrl": "https://dev-aiws.ikuma.cloud/siwc/jwt",
       "api": "anthropic-messages",
-      "apiKey": "$AIWS_GATEWAY_KEY",
+      "apiKey": "unused",
+      "headers": {
+        "Authorization": "Bearer $AIWS_GATEWAY_KEY"
+      },
       "compat": {
         "forceAdaptiveThinking": true,
         "supportsTemperature": false,

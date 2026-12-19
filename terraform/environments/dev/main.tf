@@ -16,13 +16,11 @@ module "proxy_storage" {
 module "siwc_lambda" {
   source = "../../modules/siwc-lambda"
 
-  environment              = "dev"
-  bootstrap_zip            = "${path.root}/../../../target/lambda/aiws-siwc-lambda/bootstrap.zip"
-  permissions_boundary_arn = module.account_baseline.permissions_boundary_arn
-  github_releases          = module.account_baseline.github_oidc_enabled
-
-  # Enable once Tokyo has at least 120 unreserved executions.
-  # reserved_concurrent_executions = 20
+  environment                    = "dev"
+  bootstrap_zip                  = "${path.root}/../../../target/lambda/aiws-siwc-lambda/bootstrap.zip"
+  permissions_boundary_arn       = module.account_baseline.permissions_boundary_arn
+  github_releases                = module.account_baseline.github_oidc_enabled
+  reserved_concurrent_executions = 20
 }
 
 module "proxy_api" {
@@ -30,7 +28,7 @@ module "proxy_api" {
 
   environment              = "dev"
   siwc_green_arn           = module.siwc_lambda.alias_arns.green
-  public_endpoint_enabled  = false
+  public_endpoint_enabled  = true
   custom_domain_name       = module.account_baseline.proxy_domain.name
   permissions_boundary_arn = module.account_baseline.permissions_boundary_arn
   throttling               = { rate = 1, burst = 5 }

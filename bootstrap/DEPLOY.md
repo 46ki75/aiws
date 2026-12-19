@@ -98,9 +98,9 @@ The public `ikuma.cloud` hosted zone remains in a separate account.
    `regional_domain_name` and `regional_zone_id` as the target, and target
    health evaluation off. Verify existing records rather than overwriting them.
 
-Provisioning a domain does not expose a stage. Only dev has an API, and its
-[public endpoint](../terraform/modules/siwc-lambda/DEPLOY.md#enable-the-dev-endpoint)
-is disabled by default.
+Provisioning a domain does not expose a stage. Only dev maps its API to the
+[custom domain](../terraform/modules/siwc-lambda/DEPLOY.md#enable-the-dev-endpoint).
+The default `execute-api` endpoint stays disabled.
 
 ## API Gateway logging
 

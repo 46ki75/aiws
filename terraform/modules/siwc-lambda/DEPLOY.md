@@ -4,7 +4,10 @@ Terraform creates `aiws-dev-siwc` and points `blue` and `green` at its first
 published version. After that, [Release SIWC](../../../.github/workflows/release-siwc.yml)
 controls code deployment and alias targets. `blue` is for testing; `green` is the
 live target. The [Regional REST API](../proxy-api/) invokes only `green`.
-Its public endpoint is disabled by default.
+The dev root maps the stage to `https://dev-aiws.ikuma.cloud` only. Set
+`public_endpoint_enabled = false` in the [dev root](../../environments/dev/main.tf)
+before a first deployment or migration, then [enable access](#enable-the-dev-endpoint)
+after verification.
 
 ## Upgrade from two client credentials
 
@@ -48,7 +51,8 @@ rustup toolchain install --no-self-update
 [Sign in with ChatGPT](#sign-in-with-chatgpt) to set the upstream access token.
 Never pass it to Terraform, GitHub Actions, or inference clients.
 
-Dev uses shared concurrency by default. Select the
+Dev reserves 20 Lambda executions. Before the first reservation, check the
+[regional concurrency limit](#enable-the-dev-endpoint). Select the
 [shared Terraform role](../../../bootstrap/DEPLOY.md#run-terraform-locally) and
 run these commands from the repository root. Verify that the ARN identifies
 `assumed-role/aiws-dev-terraform/` in the dev account.
@@ -175,15 +179,14 @@ Expect three `/siwc/jwt` POST methods with `authorizationType: JWT` and no
 key requirement, and three `/siwc/api-key` POST methods with `authorizationType: NONE`
 and `apiKeyRequired: true`.
 
-Once concurrency is at least 120, uncomment `reserved_concurrent_executions = 20`
-in the dev root, then review and apply the plan. The limit covers both aliases
-together. [Lambda requires 100 executions to remain unreserved](https://docs.aws.amazon.com/lambda/latest/dg/configuration-concurrency.html).
+Before reserving 20 executions across both aliases, confirm at least 120
+unreserved executions are available. [Lambda requires 100 executions to remain unreserved](https://docs.aws.amazon.com/lambda/latest/dg/configuration-concurrency.html).
 
-To accept public requests, set `public_endpoint_enabled = true` in the dev root,
-then review and apply again. This enables the `execute-api` stage URL and maps
-the domain root to the same stage. `invoke_url` returns `https://dev-aiws.ikuma.cloud`
-without a `/dev` prefix. Setting the flag to `false` removes the mapping and
-disables the stage URL without deleting the domain or certificate.
+Once `green` supports both routes, set `public_endpoint_enabled = true` in the
+dev root, then review and apply the plan. The mapping serves the stage at
+`https://dev-aiws.ikuma.cloud` without a `/dev` prefix. Setting the flag to
+`false` removes the mapping without deleting the domain or certificate.
+The default `execute-api` endpoint stays disabled in both cases.
 
 With a [gateway key](#client-keys-and-usage) and [fresh JWT](../account-baseline/DEPLOY.md#request-a-proxy-jwt),
 test with a JSON array to reach request validation without starting inference:
@@ -204,20 +207,24 @@ JWT with the wrong subject gets `403`. With the matching credential, expect
 
 ## Configure Pi
 
-Copy [the example models.json](../../../examples/pi/models.json) to
-`~/.pi/agent/models.json`. If the file already exists, merge only the
-`aiws-dev-siwc` entry into `providers`. Choose a model available to your
-ChatGPT account.
+The [example models.json](../../../examples/pi/models.json) uses `/siwc/jwt`.
+[Request a fresh JWT](../account-baseline/DEPLOY.md#request-a-proxy-jwt), then
+run from the repository root with the raw token, not a usage-plan key:
 
-Set `baseUrl` to the [enabled dev origin](#enable-the-dev-endpoint) plus the
-chosen prefix. Pi's Anthropic Messages client appends `/v1/messages` and sends
-`apiKey` as `X-API-Key`. Remove old `authHeader` and `headers` settings first:
+```sh
+AIWS_GATEWAY_KEY="$jwt" PI_CODING_AGENT_DIR=examples/pi pi -p Hi
+unset jwt
+```
 
-- **API key:** use `/siwc/api-key`, set `apiKey` to `$AIWS_GATEWAY_KEY` and
-  [export the key](#client-keys-and-usage) before launching Pi.
-- **JWT:** configure the [dev JWT profile](../account-baseline/DEPLOY.md#request-a-proxy-jwt)
-  and sign in to its SSO source. Replace these provider fields to request a
-  fresh token per call. The placeholder keeps the JWT out of `X-API-Key`.
+Pi's Anthropic Messages client appends `/v1/messages` and sends `apiKey` as
+`X-API-Key`. The example uses a placeholder there and sends the JWT only as
+`Authorization: Bearer …`. For API-key access instead, change the prefix to
+`/siwc/api-key`, remove `headers`, set `apiKey` to `$AIWS_GATEWAY_KEY`, and
+[export the gateway key](#client-keys-and-usage).
+
+For longer sessions, merge the `aiws-dev-siwc` provider into `~/.pi/agent/models.json`.
+To get a fresh JWT per request, replace the following fields and use your
+JWT profile name:
 
 ```json
 {
