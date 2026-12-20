@@ -139,26 +139,41 @@ Resources:
               - lambda:GetFunctionConfiguration
               - lambda:UpdateFunctionCode
               - lambda:PublishVersion
-              - lambda:GetAlias
+              - lambda:CreateAlias
               - lambda:UpdateAlias
             Resource: !Sub
-              - 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:aiws-${Environment}-*'
+              - 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:aiws-${Environment}-siwc'
               - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
             Condition:
-              ArnLike:
+              ArnEquals:
                 aws:PrincipalArn: !Sub
-                  - 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-*-release'
+                  - 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-siwc-release'
+                  - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
+          - Sid: ReadReleaseAliases
+            Effect: Allow
+            Action: lambda:GetAlias
+            Resource:
+              - !Sub
+                - 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:aiws-${Environment}-siwc:blue'
+                - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
+              - !Sub
+                - 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:aiws-${Environment}-siwc:green'
+                - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
+            Condition:
+              ArnEquals:
+                aws:PrincipalArn: !Sub
+                  - 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-siwc-release'
                   - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
           - Sid: SmokeTestBlue
             Effect: Allow
             Action: lambda:InvokeFunction
             Resource: !Sub
-              - 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:aiws-${Environment}-*:blue'
+              - 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:aiws-${Environment}-siwc:blue'
               - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
             Condition:
-              ArnLike:
+              ArnEquals:
                 aws:PrincipalArn: !Sub
-                  - 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-*-release'
+                  - 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-siwc-release'
                   - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
           - Sid: WriteGatewayLogs
             Effect: Allow
@@ -245,12 +260,43 @@ Resources:
             Resource: !Sub
               - 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/aiws-${Environment}-*'
               - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
-          - Sid: ManageFunctions
+          # Never grant code updates, publishing, alias writes, invocation or deletion.
+          - Sid: ConfigureSiwc
             Effect: Allow
-            Action: 'lambda:*'
+            Action:
+              - lambda:CreateFunction
+              - lambda:UpdateFunctionConfiguration
+              - lambda:GetFunction
+              - lambda:GetFunctionConfiguration
+              - lambda:GetFunctionCodeSigningConfig
+              - lambda:ListVersionsByFunction
+              - lambda:GetFunctionConcurrency
+              - lambda:PutFunctionConcurrency
+              - lambda:DeleteFunctionConcurrency
+              - lambda:ListTags
+              - lambda:TagResource
+              - lambda:UntagResource
             Resource: !Sub
-              - 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:aiws-${Environment}-*'
+              - 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:aiws-${Environment}-siwc'
               - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
+            Condition:
+              'Null':
+                lambda:Layer: 'true'
+          - Sid: InspectGreenAndRevokeAccess
+            Effect: Allow
+            Action: [lambda:GetAlias, lambda:GetPolicy, lambda:RemovePermission]
+            Resource: !Sub
+              - 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:aiws-${Environment}-siwc:green'
+              - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
+          - Sid: AllowGatewayOnGreen
+            Effect: Allow
+            Action: lambda:AddPermission
+            Resource: !Sub
+              - 'arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:aiws-${Environment}-siwc:green'
+              - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
+            Condition:
+              StringEquals:
+                lambda:Principal: apigateway.amazonaws.com
           - Sid: ManageLogGroups
             Effect: Allow
             Action: 'logs:*'

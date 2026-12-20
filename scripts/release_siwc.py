@@ -77,39 +77,49 @@ def smoke_test(client, function, candidate):
 def release(client, function, *, package=None, rollback=None):
     if (package is None) == (rollback is None):
         raise ValueError("Specify either a package or a rollback version")
-    # GetAlias accepts a qualified FunctionName for alias-scoped IAM reads.
-    # UpdateAlias requires the unqualified function and a separate Name.
-    green = client.get_alias(FunctionName=f"{function}:green", Name="green")
-    blue = client.get_alias(FunctionName=f"{function}:blue", Name="blue")
-    for alias in (green, blue):
+
+    def read(name):
+        # GetAlias accepts a qualified FunctionName for alias-scoped IAM reads.
+        try:
+            alias = client.get_alias(FunctionName=f"{function}:{name}", Name=name)
+        except client.exceptions.ResourceNotFoundException:
+            return None
         if alias.get("RoutingConfig", {}).get("AdditionalVersionWeights"):
             raise RuntimeError("Refusing to change a weighted alias")
-    previous = version(green["FunctionVersion"])
-    candidate = (
-        version(rollback)
-        if rollback is not None
-        else publish(client, function, package)
-    )
-    if rollback is not None and int(candidate) >= int(previous):
-        raise ValueError("Rollback requires an earlier published version")
+        return alias
 
-    def move(alias):
-        client.update_alias(
-            FunctionName=function,
-            Name=alias["Name"],
-            FunctionVersion=candidate,
-            RevisionId=alias["RevisionId"],
-        )
+    green = read("green")
+    blue = read("blue")
+    previous = version(green["FunctionVersion"]) if green is not None else None
+    if rollback is not None:
+        candidate = version(rollback)
+        if previous is None or int(candidate) >= int(previous):
+            raise ValueError("Rollback requires an earlier published version")
+    else:
+        candidate = publish(client, function, package)
 
-    move(blue)
+    def move(name, alias):
+        # Create is conditional on absence. Never retry a conflict as an update.
+        args = {"FunctionName": function, "Name": name, "FunctionVersion": candidate}
+        if alias is None:
+            client.create_alias(**args)
+        else:
+            client.update_alias(**args, RevisionId=alias["RevisionId"])
+
+    move("blue", blue)
     smoke_test(client, function, candidate)
     # Record the rollback target before the conditional write, even if its reply is lost.
-    message = f"{function}: previous green version **{previous}**, tested blue version **{candidate}**"
+    target = (
+        f"previous green version **{previous}**"
+        if previous
+        else "no previous green version"
+    )
+    message = f"{function}: {target}, tested blue version **{candidate}**"
     print(message, flush=True)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with Path(summary).open("a") as output:
             print(message, file=output)
-    move(green)
+    move("green", green)
     print(f"Green now serves version {candidate}")
 
 
@@ -122,8 +132,12 @@ def main(session, argv=None):
     target.add_argument("--rollback")
     args = parser.parse_args(argv)
     expected = functions[args.function]
-    if session.client("sts").get_caller_identity()["Account"] != expected:
+    caller = session.client("sts").get_caller_identity()
+    if caller["Account"] != expected:
         raise SystemExit(f"Select AWS account {expected} for {args.function}")
+    role = f"{args.function}-release"
+    if not caller["Arn"].startswith(f"arn:aws:sts::{expected}:assumed-role/{role}/"):
+        raise SystemExit(f"Assume the dedicated {role} role before releasing")
     release(
         session.client("lambda"),
         args.function,
