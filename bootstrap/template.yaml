@@ -34,6 +34,9 @@ Rules:
 Conditions:
   EnableGitHub: !Not [!Equals [!Ref GitHubOidcProvider, disabled]]
   CreateProvider: !Equals [!Ref GitHubOidcProvider, create]
+  EnableGitHubPlan: !And
+    - !Condition EnableGitHub
+    - !Not [!Equals [!FindInMap [Accounts, !Ref 'AWS::AccountId', Environment], dev]]
 
 Resources:
   StateBucket:
@@ -505,6 +508,100 @@ Resources:
     Properties:
       Url: https://token.actions.githubusercontent.com
       ClientIdList: [sts.amazonaws.com]
+
+  # Intersect the Terraform policies' resource scopes with an allowlist of refresh
+  # operations. Only the backend lock may be written before environment approval.
+  TerraformPlanBoundary:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: EnableGitHubPlan
+    Properties:
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: RefreshInfrastructure
+            Effect: Allow
+            Action:
+              - acm:DescribeCertificate
+              - acm:ListTagsForCertificate
+              - apigateway:GET
+              - cloudformation:DescribeStacks
+              - cloudformation:GetTemplate
+              - dynamodb:DescribeContinuousBackups
+              - dynamodb:DescribeTable
+              - dynamodb:DescribeTimeToLive
+              - dynamodb:ListTagsOfResource
+              - iam:GetOutboundWebIdentityFederationInfo
+              - iam:GetRole
+              - iam:GetRolePolicy
+              - iam:ListAttachedRolePolicies
+              - iam:ListRolePolicies
+              - lambda:GetAlias
+              - lambda:GetFunction
+              - lambda:GetFunctionCodeSigningConfig
+              - lambda:GetFunctionConcurrency
+              - lambda:GetFunctionConfiguration
+              - lambda:GetPolicy
+              - lambda:ListTags
+              - lambda:ListVersionsByFunction
+              - logs:DescribeLogGroups
+              - logs:ListTagsForResource
+              - ssm:GetServiceSetting
+            Resource: '*'
+          - Sid: ReadHistoryBucketConfiguration
+            Effect: Allow
+            Action:
+              - s3:GetAccelerateConfiguration
+              - s3:GetBucket*
+              - s3:GetEncryptionConfiguration
+              - s3:GetLifecycleConfiguration
+              - s3:GetReplicationConfiguration
+              - s3:ListBucket
+              - s3:ListTagsForResource
+            Resource: !Sub
+              - 'arn:${AWS::Partition}:s3:::aiws-${Environment}-history-${AWS::AccountId}'
+              - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
+          - Sid: ListStateBucket
+            Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt StateBucket.Arn
+          - Sid: ReadState
+            Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub '${StateBucket.Arn}/aiws/terraform.tfstate'
+          - Sid: ManageStateLock
+            Effect: Allow
+            Action: [s3:GetObject, s3:PutObject, s3:DeleteObject]
+            Resource: !Sub '${StateBucket.Arn}/aiws/terraform.tfstate.tflock'
+
+  TerraformPlanRole:
+    Type: AWS::IAM::Role
+    Condition: EnableGitHubPlan
+    Properties:
+      RoleName: !Sub
+        - 'aiws-${Environment}-terraform-plan'
+        - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
+      PermissionsBoundary: !Ref TerraformPlanBoundary
+      ManagedPolicyArns:
+        - !Ref TerraformStateAccess
+        - !Ref TerraformResourceAccess
+        - !Ref TerraformRoleAccess
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: GitHubTerraformPlan
+            Effect: Allow
+            Principal:
+              Federated: !If
+                - CreateProvider
+                - !Ref GitHubProvider
+                - !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/token.actions.githubusercontent.com'
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                token.actions.githubusercontent.com:aud: sts.amazonaws.com
+                token.actions.githubusercontent.com:sub: repo:46ki75@85323087/aiws@1502268128:ref:refs/heads/main
+                token.actions.githubusercontent.com:ref: refs/heads/main
+                token.actions.githubusercontent.com:workflow: Terraform
 
   TerraformDeployRole:
     Type: AWS::IAM::Role

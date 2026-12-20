@@ -1,5 +1,5 @@
 name: Terraform
-run-name: Terraform · ${{ inputs.environment }} · ${{ inputs.apply_plan && 'apply' || 'plan' }}
+run-name: Terraform · ${{ inputs.environment }}
 
 on:
   workflow_dispatch:
@@ -9,49 +9,76 @@ on:
         type: choice
         options: [stg, prod]
         required: true
-      apply_plan:
-        description: Leave blank to plan. To apply, paste the 64-character apply_plan value from the reviewed Terraform summary.
-        type: string
 
 permissions:
   contents: read
 
-# Do not change the function configuration while a release is moving aliases.
+env:
+  TARGET: ${{ inputs.environment }}
+  TF_IN_AUTOMATION: "1"
+
+# Keep releases out of the plan, approval and apply window.
 concurrency:
   group: aiws-${{ inputs.environment }}-siwc-release
   cancel-in-progress: false
 
 jobs:
-  terraform:
+  plan:
     if: github.ref == 'refs/heads/main' && contains(fromJSON('["stg","prod"]'), inputs.environment)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      changes: ${{ steps.review.outputs.changes }}
+      digest: ${{ steps.review.outputs.digest }}
+    steps:
+      - &checkout
+        uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - &tools
+        uses: jdx/mise-action@v5.6.2
+        with:
+          version: "2026.12.9"
+          install_args: python terraform
+          cache: false
+      - &target
+        id: target
+        run: python scripts/aws_accounts.py "$TARGET" >> "$GITHUB_OUTPUT"
+      - uses: aws-actions/configure-aws-credentials@v6.3.3
+        with:
+          aws-region: ap-northeast-1
+          allowed-account-ids: ${{ steps.target.outputs.account }}
+          role-to-assume: arn:aws:iam::${{ steps.target.outputs.account }}:role/aiws-${{ inputs.environment }}-terraform-plan
+          role-session-name: terraform-plan-${{ github.run_id }}-${{ github.run_attempt }}
+          role-duration-seconds: 1800
+      - name: Plan infrastructure changes
+        id: review
+        run: python scripts/terraform_ci.py
+
+  apply:
+    needs: plan
+    if: needs.plan.outputs.changes == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: aiws-${{ inputs.environment }}
     permissions:
       contents: read
       id-token: write
-    env:
-      TARGET: ${{ inputs.environment }}
-      TF_IN_AUTOMATION: "1"
     steps:
-      - uses: actions/checkout@v7.0.1
-        with:
-          persist-credentials: false
-      - uses: jdx/mise-action@v5.6.2
-        with:
-          version: "2026.12.9"
-          install_args: python terraform
-          cache: false
-      - id: target
-        run: python scripts/aws_accounts.py "$TARGET" >> "$GITHUB_OUTPUT"
+      - *checkout
+      - *tools
+      - *target
       - uses: aws-actions/configure-aws-credentials@v6.3.3
         with:
           aws-region: ap-northeast-1
           allowed-account-ids: ${{ steps.target.outputs.account }}
           role-to-assume: arn:aws:iam::${{ steps.target.outputs.account }}:role/aiws-${{ inputs.environment }}-terraform
-          role-session-name: terraform-${{ github.run_id }}-${{ github.run_attempt }}
+          role-session-name: terraform-apply-${{ github.run_id }}-${{ github.run_attempt }}
           role-duration-seconds: 1800
-      - name: Plan or apply reviewed changes
+      - name: Replan and apply only the approved changes
         env:
-          APPLY_PLAN: ${{ inputs.apply_plan }}
+          REVIEWED_DIGEST: ${{ needs.plan.outputs.digest }}
         run: python scripts/terraform_ci.py
