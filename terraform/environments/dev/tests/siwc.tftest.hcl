@@ -283,9 +283,9 @@ run "prod_proxy" {
       output.siwc_lambda.release_role_arn == "arn:aws:iam::722285836028:role/aiws-prod-siwc-release" &&
       output.proxy_storage.oauth_table.name == "aiws-prod-oauth" &&
       output.proxy_api.access_log_group_name == "/aws/apigateway/aiws-prod-proxy" &&
-      output.proxy_api.invoke_url == null
+      output.proxy_api.invoke_url == "https://aiws.ikuma.cloud"
     )
-    error_message = "Production needs its own release role and proxy without a public mapping."
+    error_message = "Production must use its own release role and serve the proxy at the production domain root."
   }
 
   assert {
