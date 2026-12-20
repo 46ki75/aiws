@@ -42,6 +42,12 @@ usage = 'arg "<environment>" { choices "dev" "stg" "prod" }'
 raw = true
 run = 'python -B scripts/login_siwc.py "${usage_environment?}"'
 
+[tasks."siwc:check"]
+description = "Check the Rust workspace and SIWC release tooling before packaging"
+depends = ["rust:ci", "lint:siwc-lock"]
+dir = "scripts"
+run = "python -B -m unittest test_release_siwc"
+
 [tasks."siwc:deploy:dev:local"]
 description = "Build this working tree and deploy directly using the aiws-dev-siwc-release role"
 env = { PYTHONDONTWRITEBYTECODE = "1" }
@@ -160,9 +166,11 @@ uv run --no-project --no-python-downloads --python "$(command -v python)" \
   '
 '''
 
-[tasks.lint]
-depends = ["rust:lint", "lint:actions", "terraform:validate"]
+[tasks."lint:siwc-lock"]
 run = "uv lock --check --offline --script scripts/release_siwc.py"
+
+[tasks.lint]
+depends = ["rust:lint", "lint:actions", "lint:siwc-lock", "terraform:validate"]
 
 [tasks.test]
 depends = ["rust:test", "terraform:test", "python:test"]
