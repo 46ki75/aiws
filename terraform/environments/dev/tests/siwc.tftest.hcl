@@ -222,9 +222,9 @@ run "stg_proxy" {
       output.siwc_lambda.release_role_arn == "arn:aws:iam::211307046118:role/aiws-stg-siwc-release" &&
       output.proxy_storage.oauth_table.name == "aiws-stg-oauth" &&
       output.proxy_api.access_log_group_name == "/aws/apigateway/aiws-stg-proxy" &&
-      output.proxy_api.invoke_url == null
+      output.proxy_api.invoke_url == "https://stg-aiws.ikuma.cloud"
     )
-    error_message = "Staging needs its own release role and proxy without a public mapping."
+    error_message = "Staging must use its own release role and serve the proxy at the staging domain root."
   }
 
   assert {

@@ -4,9 +4,9 @@ Terraform creates `aiws-<environment>-siwc` with an [inert placeholder](bootstra
 on `$LATEST`. It never publishes versions or creates aliases. [Release SIWC](#deploy-or-roll-back)
 publishes application code, tests `blue` and only then creates or updates `green`.
 The [Regional REST API](../proxy-api/) invokes only `green`.
-Only dev currently enables its domain mapping. Keep `public_endpoint_enabled = false`
-in the [selected root](../../environments/) for a first deployment or migration,
-then [enable access](#enable-the-endpoint) after verification.
+For a first deployment or migration, set `public_endpoint_enabled = false` in the
+[selected root](../../environments/), then [enable access](#enable-the-endpoint)
+after verifying `green`.
 
 ## Upgrade existing functions
 
@@ -196,11 +196,10 @@ unreserved executions are available. [Lambda requires 100 executions to remain u
 
 Once `green` supports both routes, set `public_endpoint_enabled = true` in the
 selected root and update the corresponding [mapping assertion](../../environments/dev/tests/siwc.tftest.hcl).
-Review and apply the plan. Terraform checks for a numbered `green` version before
-adding the six invocation grants and the domain mapping. The stage is served without
-a stage prefix. Setting the flag to `false` removes the grants and mapping without
-deleting the domain or certificate.
-The default `execute-api` endpoint stays disabled in both cases.
+Review and apply the plan for staging first. Terraform checks for a numbered
+`green` version before adding six invocation grants and the root domain mapping.
+Verify authentication and streaming inference in staging before enabling production.
+The default `execute-api` endpoint stays disabled.
 
 With a [gateway key](#client-keys-and-usage) and [fresh JWT](../account-baseline/DEPLOY.md#request-a-proxy-jwt),
 test with a JSON array to reach request validation without starting inference:
@@ -218,6 +217,11 @@ unset jwt
 Expect `403` without a key and `401` for a missing or malformed JWT. A signed
 JWT with the wrong subject gets `403`. With the matching credential, expect
 `422` for Responses and `400` for Chat Completions or Messages on either prefix.
+
+To disable access, set the flag to `false` and update the mapping assertion.
+This removes the grants and mapping without deleting the domain or certificate.
+[Review and apply deletions locally](../../../bootstrap/DEPLOY.md#terraform-on-github-actions-stg-and-prod);
+the GitHub workflow rejects them.
 
 ## Configure Pi
 
