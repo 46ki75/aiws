@@ -27,7 +27,7 @@ module "proxy_api" {
 
   environment              = "stg"
   siwc_green_arn           = module.siwc_lambda.alias_arns.green
-  public_endpoint_enabled  = true
+  public_endpoint_enabled  = false
   custom_domain_name       = module.account_baseline.proxy_domain.name
   permissions_boundary_arn = module.account_baseline.permissions_boundary_arn
   throttling               = { rate = 1, burst = 5 }
