@@ -178,6 +178,22 @@ Resources:
                 aws:PrincipalArn: !Sub
                   - 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-siwc-release'
                   - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
+          # API Gateway writes a test event here when it registers the regional logging role.
+          - Sid: ValidateGatewayLoggingRole
+            Effect: Allow
+            Action:
+              - logs:CreateLogGroup
+              - logs:CreateLogStream
+              - logs:DescribeLogStreams
+              - logs:PutLogEvents
+            Resource:
+              - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/apigateway/welcome'
+              - !Sub 'arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/apigateway/welcome:*'
+            Condition:
+              ArnEquals:
+                aws:PrincipalArn: !Sub
+                  - 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-apigateway-logs'
+                  - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
           - Sid: WriteGatewayLogs
             Effect: Allow
             Action:
