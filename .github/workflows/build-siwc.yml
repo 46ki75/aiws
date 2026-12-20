@@ -17,9 +17,10 @@ jobs:
       - uses: jdx/mise-action@v5.6.2
         with:
           version: "2026.12.9"
+          install_args: aqua:nextest-rs/nextest/cargo-nextest cargo-lambda python uv zig
           cache: false
       - run: rustup toolchain install --no-self-update
-      - run: mise run check
+      - run: mise run siwc:check
       - run: mise run rust:build:lambda
       - uses: actions/upload-artifact@v7.0.2
         with:

@@ -312,7 +312,10 @@ both deploy GitHub's `main`, not your working tree.
 In GitHub, run **Actions → Release SIWC → Run workflow** on `main`, select
 `dev`, `stg` or `prod`, then choose the operation:
 
-- **deploy** builds and checks the selected commit, then publishes the ZIP.
+- **deploy** checks the Rust workspace, tests the release script and verifies its
+  dependency lock before building the ZIP. Publishing requires approval.
+  Run `mise run --silent siwc:check` to repeat these checks locally. Terraform
+  checks stay in [CI](../../../.github/workflows/ci.yml), not the release build.
 - **rollback** skips the build. Enter the previous green version number from the
   deployment summary in `rollback_version`. The first release has no rollback target.
 
