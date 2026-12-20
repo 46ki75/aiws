@@ -12,6 +12,8 @@ import os
 import re
 from pathlib import Path
 
+from aws_accounts import ACCOUNTS
+
 
 def version(value):
     if not re.fullmatch(r"[1-9][0-9]*", value):
@@ -75,7 +77,8 @@ def smoke_test(client, function, candidate):
 def release(client, function, *, package=None, rollback=None):
     if (package is None) == (rollback is None):
         raise ValueError("Specify either a package or a rollback version")
-    # Lambda authorizes FunctionName, not Name, against the alias ARNs in IAM.
+    # GetAlias accepts a qualified FunctionName for alias-scoped IAM reads.
+    # UpdateAlias requires the unqualified function and a separate Name.
     green = client.get_alias(FunctionName=f"{function}:green", Name="green")
     blue = client.get_alias(FunctionName=f"{function}:blue", Name="blue")
     for alias in (green, blue):
@@ -92,7 +95,7 @@ def release(client, function, *, package=None, rollback=None):
 
     def move(alias):
         client.update_alias(
-            FunctionName=alias["AliasArn"],
+            FunctionName=function,
             Name=alias["Name"],
             FunctionVersion=candidate,
             RevisionId=alias["RevisionId"],
@@ -110,18 +113,26 @@ def release(client, function, *, package=None, rollback=None):
     print(f"Green now serves version {candidate}")
 
 
-if __name__ == "__main__":
-    import boto3
-
+def main(session, argv=None):
+    functions = {f"aiws-{env}-siwc": account for env, account in ACCOUNTS.items()}
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("function")
+    parser.add_argument("function", choices=functions)
     target = parser.add_mutually_exclusive_group(required=True)
     target.add_argument("--package", type=Path)
     target.add_argument("--rollback")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    expected = functions[args.function]
+    if session.client("sts").get_caller_identity()["Account"] != expected:
+        raise SystemExit(f"Select AWS account {expected} for {args.function}")
     release(
-        boto3.client("lambda"),
+        session.client("lambda"),
         args.function,
         package=args.package,
         rollback=args.rollback,
     )
+
+
+if __name__ == "__main__":
+    import boto3
+
+    main(boto3.Session(region_name="ap-northeast-1"))

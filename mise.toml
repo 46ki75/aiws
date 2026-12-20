@@ -33,7 +33,17 @@ usage = 'arg "<environment>" { choices "dev" "stg" "prod" }'
 raw = true
 run = 'python -B scripts/login_siwc.py "${usage_environment?}"'
 
+[tasks."siwc:deploy:dev:local"]
+description = "Build this working tree and release directly to the dev Lambda using local AWS credentials"
+env = { PYTHONDONTWRITEBYTECODE = "1" }
+raw = true
+run = [
+  { task = "rust:build:lambda" },
+  "uv run --locked --no-python-downloads --script scripts/release_siwc.py --package target/lambda/aiws-siwc-lambda/bootstrap.zip -- aiws-dev-siwc",
+]
+
 [tasks."siwc:deploy:dev"]
+description = "Dispatch Release SIWC on GitHub main for dev"
 run = [{ task = "siwc:deploy", args = ["dev"] }]
 
 [tasks."siwc:deploy"]
@@ -61,7 +71,7 @@ gh workflow run release-siwc.yml --repo "$repo" --ref main -f environment="${usa
 
 [tasks."rust:build:lambda"]
 description = "Package aiws-siwc-lambda for ARM64 Lambda without deploying"
-run = "cargo lambda build --locked --release --arm64 --bin aiws-siwc-lambda --output-format zip"
+run = "cargo lambda build --locked --release --arm64 --bin aiws-siwc-lambda --output-format zip --lambda-dir target/lambda"
 
 [tasks."rust:fmt"]
 run = "cargo fmt --all"

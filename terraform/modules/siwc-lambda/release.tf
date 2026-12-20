@@ -38,13 +38,14 @@ resource "aws_iam_role_policy" "release" {
     Version = "2012-10-17"
     Statement = [
       {
+        # UpdateAlias requires the unqualified function ARN even when Name specifies an alias.
         Effect   = "Allow"
-        Action   = ["lambda:GetFunctionConfiguration", "lambda:UpdateFunctionCode", "lambda:PublishVersion"]
+        Action   = ["lambda:GetFunctionConfiguration", "lambda:UpdateFunctionCode", "lambda:PublishVersion", "lambda:UpdateAlias"]
         Resource = aws_lambda_function.siwc.arn
       },
       {
         Effect   = "Allow"
-        Action   = ["lambda:GetAlias", "lambda:UpdateAlias"]
+        Action   = "lambda:GetAlias"
         Resource = [for alias in aws_lambda_alias.siwc : alias.arn]
       },
       {

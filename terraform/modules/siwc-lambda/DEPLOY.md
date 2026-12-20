@@ -1,9 +1,9 @@
 # Release SIWC
 
 Terraform creates `aiws-<environment>-siwc` and points `blue` and `green` at its first
-published version. After that, [Release SIWC](../../../.github/workflows/release-siwc.yml)
-controls code deployment and alias targets. `blue` is for testing; `green` is the
-live target. The [Regional REST API](../proxy-api/) invokes only `green`.
+published version. After that, [release code](#deploy-or-roll-back) locally for
+dev or through GitHub Actions. `blue` is for testing; the [Regional REST API](../proxy-api/)
+invokes only `green`.
 Only dev currently enables its domain mapping. Keep `public_endpoint_enabled = false`
 in the [selected root](../../environments/) for a first deployment or migration,
 then [enable access](#enable-the-endpoint) after verification.
@@ -37,9 +37,10 @@ Check [regional logging](../../../bootstrap/DEPLOY.md#api-gateway-logging),
 [DNS validation](../../../bootstrap/DEPLOY.md#proxy-domains),
 [account-wide JWT issuance](../account-baseline/DEPLOY.md#check-the-account) and
 [regional concurrency](#enable-the-endpoint) before applying. Each root reserves
-20 Lambda executions. Enable GitHub OIDC in the stack so Terraform can create
-the separate release role. Require approval in `aiws-<environment>` and restrict
-deployments to `main`. Approval allows running code with the Lambda execution role.
+20 Lambda executions. For GitHub releases, enable GitHub OIDC in the stack so
+Terraform can create the separate release role. Require approval in
+`aiws-<environment>` and restrict deployments to `main`. Approval allows
+running code with the Lambda execution role.
 
 Install the local tools from the repository root:
 
@@ -67,8 +68,8 @@ terraform -chdir="$root" plan
 ```
 
 After reviewing the plan, run `terraform -chdir="$root" apply`.
-Check `terraform -chdir="$root" output siwc_lambda` for both
-alias ARNs and a non-null `release_role_arn` before running Release SIWC.
+Check `terraform -chdir="$root" output siwc_lambda` for both alias ARNs.
+GitHub releases also require a non-null `release_role_arn`.
 
 ## Sign in with ChatGPT
 
@@ -216,10 +217,13 @@ The [example models.json](../../../examples/pi/models.json) uses dev's `/siwc/jw
 For staging or production, change both the base URL and JWT audience to use
 the [matching domain](../../../bootstrap/DEPLOY.md) and select that account's JWT profile.
 [Request a fresh JWT](../account-baseline/DEPLOY.md#request-a-proxy-jwt), then
-run from the repository root with the raw token, not a usage-plan key:
+run from the repository root with the raw token, not a usage-plan key. Select
+the provider explicitly: with `AWS_PROFILE` set, Pi can otherwise choose Amazon
+Bedrock instead of the proxy.
 
 ```sh
-AIWS_GATEWAY_KEY="$jwt" PI_CODING_AGENT_DIR=examples/pi pi -p Hi
+AIWS_GATEWAY_KEY="$jwt" PI_CODING_AGENT_DIR=examples/pi \
+  pi --model aiws-dev-siwc/gpt-6.3-astra -p Hi
 unset jwt
 ```
 
@@ -250,8 +254,31 @@ pi --model aiws-dev-siwc/gpt-6.3-astra
 
 ## Deploy or roll back
 
-To deploy from the repository root, merge the release changes into `main`,
-update your checkout, and sign in to GitHub CLI with Actions write access:
+### Local working tree (dev only)
+
+Use the [dev Terraform profile](../../../bootstrap/DEPLOY.md#run-terraform-locally)
+from the repository root. Finish or cancel any pending dev release first:
+local runs do not share GitHub's concurrency lock.
+
+```sh
+AWS_PROFILE=46ki75-aiws-dev-terraform mise run --silent siwc:deploy:dev:local
+```
+
+This builds the ARM64 ZIP from your working tree, including uncommitted changes.
+It checks the AWS account, then [tests and promotes](#verify-the-release) the
+package on `aiws-dev-siwc` in `ap-northeast-1`. It requires no commit, push,
+GitHub approval, or Terraform apply. It does not [enable the endpoint](#enable-the-endpoint).
+
+### GitHub Actions (dev, staging, and production)
+
+The [release role](release.tf) needs `lambda:UpdateAlias` on the SIWC function
+itself, not its alias ARNs. [UpdateAlias](https://docs.aws.amazon.com/lambda/latest/api/API_UpdateAlias.html)
+requires an unqualified function name. If upgrading an alias-only policy, apply
+the reviewed role policy change before dispatching a new release. Keep the
+domain mapping disabled until `green` is verified.
+
+Merge the release changes into `main`, update your checkout, and sign in to
+GitHub CLI with Actions write access:
 
 ```sh
 mise install gh
@@ -263,8 +290,8 @@ GitHub's `main`. It starts [Release SIWC](https://github.com/46ki75/aiws/actions
 which builds the remote commit, not a local ZIP. Check the run's commit, approve
 the matching `aiws-<environment>` job, and wait for `green` to be updated
 before enabling the domain mapping. The task does not wait for the workflow
-or apply Terraform. The original `siwc:login:dev` and `siwc:deploy:dev` tasks
-still select dev.
+or apply Terraform. `siwc:deploy:dev` is shorthand for `siwc:deploy dev`;
+both deploy GitHub's `main`, not your working tree.
 
 In GitHub, run **Actions → Release SIWC → Run workflow** on `main`, select
 `dev`, `stg` or `prod`, then choose the operation:
@@ -273,12 +300,14 @@ In GitHub, run **Actions → Release SIWC → Run workflow** on `main`, select
 - **rollback** skips the build. Enter the previous green version number from the
   deployment summary in `rollback_version`.
 
-Both operations move `blue` first and invoke it directly with a REST event
+### Verify the release
+
+Local and GitHub releases move `blue` first and invoke it directly with a REST event
 that lacks a gateway key ID. The test checks the executed version and a
 streamed `401` authentication error. It bypasses API Gateway and does not
 perform inference or verify the upstream token. If the test fails, `green` stays
-unchanged. Otherwise the workflow records the previous
-version and [conditionally updates the alias](https://docs.aws.amazon.com/lambda/latest/api/API_UpdateAlias.html).
+unchanged. Otherwise the [release script](../../../scripts/release_siwc.py) prints
+the previous `green` version for rollback and [conditionally updates the alias](https://docs.aws.amazon.com/lambda/latest/api/API_UpdateAlias.html).
 If the update result is unclear, check the live target before retrying:
 
 ```sh
