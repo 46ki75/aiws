@@ -24,6 +24,15 @@ terraform = "1.17.3"
 uv = "0.14.0"
 zig = "0.17.1"
 
+[tasks."bootstrap:deploy"]
+description = "Deploy the bootstrap stack for the AWS profile's account after confirmation"
+usage = '''
+arg "<profile>"
+arg "<github>" { choices "create" "existing" "disabled" }
+'''
+raw = true
+run = 'python -B scripts/deploy_bootstrap.py "${usage_profile?}" "${usage_github?}"'
+
 [tasks."siwc:login:dev"]
 run = [{ task = "siwc:login", args = ["dev"] }]
 

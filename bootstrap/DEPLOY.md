@@ -20,24 +20,26 @@ boundary](../terraform/modules/siwc-lambda/DEPLOY.md#upgrade-from-two-client-cre
 
 ## Deploy bootstrap
 
-Run from the repository root with administrator credentials for the selected
-account. Select [GitHub access](#optional-github-actions-access) explicitly.
-Use `create` while the stack owns the provider, including on subsequent updates.
+From the repository root, use AWS CLI v2 and `mise install python`. Pass the
+administrator profile and [GitHub access mode](#optional-github-actions-access).
+For example, to enable GitHub Actions in staging when no provider exists:
 
 ```sh
-environment=dev  # dev, stg, or prod
-github=create  # create for a stack-owned provider, existing to reuse one, disabled for local-only access
-export AWS_REGION=ap-northeast-1
-aws sts get-caller-identity --query Account --output text
-aws cloudformation deploy \
-  --stack-name "aiws-$environment-bootstrap" \
-  --template-file bootstrap/template.yaml \
-  --capabilities CAPABILITY_NAMED_IAM \
-  --tags Project=aiws Environment="$environment" \
-  --parameter-overrides Environment="$environment" GitHubOidcProvider="$github"
+mise run --silent bootstrap:deploy 46ki75-aiws-stg create
+```
 
-aws cloudformation describe-stacks --stack-name "aiws-$environment-bootstrap" \
-  --query 'Stacks[0].Outputs' --output yaml
+The task calls STS with that profile, derives the stack name and tags from the
+account, and asks for confirmation. Verify the account ID above and the stack
+name `aiws-<environment>-bootstrap`. The template checks the name and derives
+the environment from `AWS::AccountId`. **Do not pass an `Environment` parameter**,
+even when updating an older stack. Keep using `create` while the stack owns the
+provider, including on subsequent updates.
+
+To inspect the staging outputs:
+
+```sh
+aws cloudformation describe-stacks --profile 46ki75-aiws-stg --region ap-northeast-1 \
+  --stack-name aiws-stg-bootstrap --query 'Stacks[0].Outputs' --output yaml
 ```
 
 Compare `BackendConfig` with `backend.tf` in the matching root. Use the default
@@ -154,7 +156,7 @@ apply Terraform locally to remove the release role as well.
 ## Terraform on GitHub Actions (stg and prod)
 
 Start with `stg`. For each account, [deploy bootstrap](#deploy-bootstrap) manually
-with GitHub access enabled. If the provider does not exist, use `github=create`.
+with GitHub access enabled. If the provider does not exist, use `create`.
 Protect the matching `aiws-stg` or `aiws-prod` environment with required reviewers
 and restrict deployment to `main`. Check [first-deployment prerequisites](../terraform/modules/siwc-lambda/DEPLOY.md#first-deployment),
 including account-wide federation and regional logging, before approval.
@@ -180,7 +182,7 @@ local Terraform for dev.
 
 Redeploy bootstrap only to change state infrastructure, trust, or permissions
 outside the current guardrails. Use administrator credentials, not the Terraform
-role. Do not change `Environment`. New trust conditions govern new sessions only.
+role. New trust conditions govern new sessions only.
 
 Before deleting the stack, remove dependent roles and retire Terraform-managed
 resources. Coordinate DNS removal with the zone owner. Deleting a successful
