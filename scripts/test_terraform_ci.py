@@ -1,7 +1,12 @@
+import base64
+import hashlib
 import io
 import json
+import os
 import subprocess
+import tempfile
 import unittest
+import zipfile
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
@@ -12,6 +17,10 @@ from terraform_ci import run
 class TerraformTest(unittest.TestCase):
     def setUp(self):
         self.output = self.enterContext(redirect_stdout(io.StringIO()))
+        self.summary = (
+            Path(self.enterContext(tempfile.TemporaryDirectory())) / "summary"
+        )
+        self.enterContext(patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(self.summary)))
         self.command = self.enterContext(patch("terraform_ci.subprocess.run"))
         self.plan = {
             "timestamp": "first run",
@@ -85,6 +94,73 @@ class TerraformTest(unittest.TestCase):
             self.assertRaisesRegex(SystemExit, "logging role"),
         ):
             run("prod", "commit", "")
+        self.assertNotIn("apply", self.commands())
+
+    def test_summary_contains_only_the_reviewed_target_commit_and_digest(self):
+        digest = self.preview()
+        summary = self.summary.read_text()
+        self.assertIn(digest, summary)
+        self.assertIn("apply_plan", summary)
+        self.assertIn("stg", summary)
+        self.assertIn("commit", summary)
+        self.assertNotIn("synthetic-key", summary)
+
+    def test_artifact_digest_rejected_before_planning(self):
+        with self.assertRaisesRegex(SystemExit, "apply_plan"):
+            run("prod", "commit", "sha256:" + "1" * 64)
+        self.command.assert_not_called()
+
+    def test_terraform_cannot_publish_or_promote_code(self):
+        item = self.plan["resource_changes"][0]
+        item["type"] = "aws_lambda_alias"
+        with self.assertRaisesRegex(SystemExit, "release"):
+            run("prod", "commit", "")
+        item["type"] = "aws_lambda_function"
+        for change in [
+            {"actions": ["create"], "after": {"publish": True}},
+            {"actions": ["create"], "after": {"publish": False, "filename": "app.zip"}},
+            {
+                "actions": ["update"],
+                "before": {"filename": "existing.zip"},
+                "after": {"publish": False, "filename": "app.zip"},
+            },
+        ]:
+            item["change"] = change
+            with (
+                self.subTest(change=change),
+                self.assertRaisesRegex(SystemExit, "release"),
+            ):
+                run("prod", "commit", "")
+        self.assertNotIn("apply", self.commands())
+
+    def test_only_the_planned_inert_zip_can_be_applied(self):
+        item = self.plan["resource_changes"][0]
+        item["type"] = "aws_lambda_function"
+        filename = "./.terraform/siwc-placeholder.zip"
+        package = self.summary.parent / "placeholder.zip"
+        with zipfile.ZipFile(package, "w") as archive:
+            archive.writestr("bootstrap", "#!/bin/sh\nexit 1\n")
+        data = package.read_bytes()
+        item["change"]["after"] = {
+            "publish": False,
+            "filename": filename,
+            "source_code_hash": base64.b64encode(
+                hashlib.sha256(data).digest()
+            ).decode(),
+        }
+        with patch.object(Path, "read_bytes", return_value=data):
+            digest = self.preview()
+        with zipfile.ZipFile(package, "w") as archive:
+            archive.writestr("bootstrap", "unexpected executable")
+        other = package.read_bytes()
+        with patch.object(Path, "read_bytes", return_value=other):
+            with self.assertRaisesRegex(SystemExit, "placeholder"):
+                run("stg", "commit", digest)
+            item["change"]["after"]["source_code_hash"] = base64.b64encode(
+                hashlib.sha256(other).digest()
+            ).decode()
+            with self.assertRaisesRegex(SystemExit, "placeholder"):
+                run("stg", "commit", "")
         self.assertNotIn("apply", self.commands())
 
     def test_invalid_target_cannot_reach_terraform(self):

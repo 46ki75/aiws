@@ -17,7 +17,6 @@ module "siwc_lambda" {
   source = "../../modules/siwc-lambda"
 
   environment                    = "dev"
-  bootstrap_zip                  = "${path.root}/../../../target/lambda/aiws-siwc-lambda/bootstrap.zip"
   permissions_boundary_arn       = module.account_baseline.permissions_boundary_arn
   github_releases                = module.account_baseline.github_oidc_enabled
   reserved_concurrent_executions = 20

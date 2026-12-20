@@ -1,6 +1,9 @@
-variable "bootstrap_zip" {
-  type     = string
-  nullable = false
+# CreateFunction needs a ZIP even before the first release. Never read a build artifact.
+data "archive_file" "placeholder" {
+  type             = "zip"
+  source_file      = "${path.module}/bootstrap"
+  output_file_mode = "0755"
+  output_path      = "${path.root}/.terraform/siwc-placeholder.zip"
 }
 
 variable "reserved_concurrent_executions" {
@@ -29,14 +32,15 @@ resource "aws_iam_role_policy" "parameters" {
 resource "aws_lambda_function" "siwc" {
   function_name                  = local.function_name
   role                           = aws_iam_role.execution.arn
-  filename                       = var.bootstrap_zip
+  filename                       = data.archive_file.placeholder.output_path
+  source_code_hash               = data.archive_file.placeholder.output_base64sha256
   runtime                        = "provided.al2023"
   handler                        = "bootstrap"
   architectures                  = ["arm64"]
   memory_size                    = 512
   timeout                        = 900
   reserved_concurrent_executions = var.reserved_concurrent_executions
-  publish                        = true
+  publish                        = false
   tags                           = local.tags
 
   logging_config {
@@ -53,24 +57,25 @@ resource "aws_lambda_function" "siwc" {
   depends_on = [aws_iam_role_policy.logs, aws_iam_role_policy.parameters]
 
   lifecycle {
-    # Terraform seeds the first version. Local dev and Actions releases manage subsequent code.
-    ignore_changes = [filename, source_code_hash]
+    # A configuration change must never upload the placeholder over released code.
+    ignore_changes  = [filename, source_code_hash]
+    prevent_destroy = true
   }
 }
 
-resource "aws_lambda_alias" "siwc" {
-  for_each = toset(["blue", "green"])
-
-  name             = each.key
-  function_name    = aws_lambda_function.siwc.function_name
-  function_version = aws_lambda_function.siwc.version
-
+# Hand existing aliases to the release workflow without changing traffic.
+removed {
+  from = aws_lambda_alias.siwc
   lifecycle {
-    # Publishing code or changing configuration must not promote a release.
-    ignore_changes = [function_version]
+    destroy = false
   }
+}
+
+locals {
+  alias_arns = { for color in ["blue", "green"] : color => "${aws_lambda_function.siwc.arn}:${color}" }
 }
 
 output "alias_arns" {
-  value = { for color, alias in aws_lambda_alias.siwc : color => alias.arn }
+  description = "Expected alias ARNs. Only a release creates the aliases."
+  value       = local.alias_arns
 }

@@ -49,17 +49,13 @@ mock_provider "aws" {
 
   mock_resource "aws_lambda_function" {
     override_during = plan
-    defaults = {
-      arn     = "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc"
-      version = "7"
-    }
+    defaults        = { arn = "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc" }
   }
-}
 
-override_resource {
-  target          = module.siwc_lambda.aws_lambda_alias.siwc["green"]
-  override_during = plan
-  values          = { arn = "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc:green" }
+  mock_data "aws_lambda_alias" {
+    override_during = plan
+    defaults        = { function_version = "7" }
+  }
 }
 
 run "old_bootstrap" {
@@ -209,9 +205,9 @@ run "stg_proxy" {
   }
 
   override_resource {
-    target          = module.siwc_lambda.aws_lambda_alias.siwc["green"]
+    target          = module.siwc_lambda.aws_lambda_function.siwc
     override_during = plan
-    values          = { arn = "arn:aws:lambda:ap-northeast-1:211307046118:function:aiws-stg-siwc:green" }
+    values          = { arn = "arn:aws:lambda:ap-northeast-1:211307046118:function:aiws-stg-siwc" }
   }
 
   override_resource {
@@ -270,9 +266,9 @@ run "prod_proxy" {
   }
 
   override_resource {
-    target          = module.siwc_lambda.aws_lambda_alias.siwc["green"]
+    target          = module.siwc_lambda.aws_lambda_function.siwc
     override_during = plan
-    values          = { arn = "arn:aws:lambda:ap-northeast-1:722285836028:function:aiws-prod-siwc:green" }
+    values          = { arn = "arn:aws:lambda:ap-northeast-1:722285836028:function:aiws-prod-siwc" }
   }
 
   override_resource {
@@ -311,44 +307,36 @@ run "bootstrap" {
 
   variables {
     environment                    = "dev"
-    bootstrap_zip                  = "bootstrap.zip"
     permissions_boundary_arn       = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary"
     reserved_concurrent_executions = 20
     github_releases                = true
   }
 
-  override_resource {
-    target          = aws_lambda_alias.siwc["blue"]
-    override_during = plan
-    values          = { arn = "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc:blue" }
-  }
-
-  override_resource {
-    target          = aws_lambda_alias.siwc["green"]
-    override_during = plan
-    values          = { arn = "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc:green" }
-  }
-
   assert {
     condition = (
-      aws_lambda_function.siwc.publish &&
+      !aws_lambda_function.siwc.publish &&
+      aws_lambda_function.siwc.filename == "${path.root}/.terraform/siwc-placeholder.zip" &&
+      aws_lambda_function.siwc.source_code_hash == data.archive_file.placeholder.output_base64sha256 &&
+      basename(data.archive_file.placeholder.source_file) == "bootstrap" &&
+      file(data.archive_file.placeholder.source_file) == "#!/bin/sh\nexit 1\n" &&
+      data.archive_file.placeholder.output_file_mode == "0755" &&
       aws_lambda_function.siwc.architectures[0] == "arm64" &&
       aws_lambda_function.siwc.runtime == "provided.al2023" &&
       aws_lambda_function.siwc.reserved_concurrent_executions == var.reserved_concurrent_executions &&
       aws_lambda_function.siwc.logging_config[0].log_group == "/aws/lambda/aiws-dev-siwc" &&
       aws_cloudwatch_log_group.siwc.retention_in_days == 7
     )
-    error_message = "Bootstrap must publish the ARM64 package and reuse the managed log group."
+    error_message = "Provision only the inert, unpublished placeholder, never the application package."
   }
 
   assert {
     condition = (
-      toset(keys(aws_lambda_alias.siwc)) == toset(["blue", "green"]) &&
-      alltrue([for color, alias in aws_lambda_alias.siwc :
-        alias.name == color && alias.function_name == "aiws-dev-siwc" && alias.function_version == "7"
-      ])
+      output.alias_arns == {
+        blue  = "${aws_lambda_function.siwc.arn}:blue"
+        green = "${aws_lambda_function.siwc.arn}:green"
+      }
     )
-    error_message = "Both aliases must start on the same numbered bootstrap version."
+    error_message = "The release owns the aliases; Terraform only predicts their ARNs."
   }
 
   assert {
@@ -378,28 +366,66 @@ run "bootstrap" {
       "token.actions.githubusercontent.com:ref"      = "refs/heads/main"
       "token.actions.githubusercontent.com:workflow" = "Release SIWC"
     }
-    error_message = "Release access must require the dev environment and release workflow on main."
+    error_message = "GitHub access must require the dev environment and release workflow on main."
+  }
+
+  assert {
+    condition = jsondecode(aws_iam_role.release[0].assume_role_policy).Statement[1] == {
+      Sid       = "LocalDevAdministrators"
+      Effect    = "Allow"
+      Action    = "sts:AssumeRole"
+      Principal = { AWS = "arn:aws:iam::741297776677:root" }
+      Condition = {
+        ArnLike = {
+          "aws:PrincipalArn" = "arn:aws:iam::741297776677:role/aws-reserved/sso.amazonaws.com/ap-northeast-1/AWSReservedSSO_AdministratorAccess_*"
+        }
+      }
+    }
+    error_message = "Local dev releases must use SSO, not Terraform credentials."
   }
 
   assert {
     condition = jsondecode(aws_iam_role_policy.release[0].policy).Statement == [
       {
         Effect   = "Allow"
-        Action   = ["lambda:GetFunctionConfiguration", "lambda:UpdateFunctionCode", "lambda:PublishVersion", "lambda:UpdateAlias"]
+        Action   = ["lambda:GetFunctionConfiguration", "lambda:UpdateFunctionCode", "lambda:PublishVersion", "lambda:CreateAlias", "lambda:UpdateAlias"]
         Resource = aws_lambda_function.siwc.arn
       },
       {
         Effect   = "Allow"
         Action   = "lambda:GetAlias"
-        Resource = [aws_lambda_alias.siwc["blue"].arn, aws_lambda_alias.siwc["green"].arn]
+        Resource = [output.alias_arns.blue, output.alias_arns.green]
       },
       {
         Effect   = "Allow"
         Action   = "lambda:InvokeFunction"
-        Resource = aws_lambda_alias.siwc["blue"].arn
+        Resource = output.alias_arns.blue
       },
     ]
     error_message = "UpdateAlias needs the unqualified SIWC function; restrict GetAlias to blue and green and invocation to blue."
+  }
+}
+
+run "protected_release" {
+  command = plan
+
+  module {
+    source = "../../modules/siwc-lambda"
+  }
+
+  variables {
+    environment              = "prod"
+    permissions_boundary_arn = "arn:aws:iam::722285836028:policy/aiws-prod-siwc-boundary"
+    github_releases          = true
+  }
+
+  assert {
+    condition = (
+      length(jsondecode(aws_iam_role.release[0].assume_role_policy).Statement) == 1 &&
+      jsondecode(aws_iam_role.release[0].assume_role_policy).Statement[0].Action == "sts:AssumeRoleWithWebIdentity" &&
+      endswith(jsondecode(aws_iam_role.release[0].assume_role_policy).Statement[0].Condition.StringEquals["token.actions.githubusercontent.com:sub"], ":environment:aiws-prod")
+    )
+    error_message = "Production must not inherit the local dev deployment path."
   }
 }
 
@@ -412,7 +438,6 @@ run "shared_concurrency" {
 
   variables {
     environment              = "dev"
-    bootstrap_zip            = "bootstrap.zip"
     permissions_boundary_arn = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary"
     github_releases          = false
   }
@@ -420,6 +445,14 @@ run "shared_concurrency" {
   assert {
     condition     = aws_lambda_function.siwc.reserved_concurrent_executions == -1
     error_message = "Omitting the reservation must use shared concurrency, not disable invocations."
+  }
+
+  assert {
+    condition = (
+      length(aws_iam_role.release) == 1 &&
+      one(jsondecode(aws_iam_role.release[0].assume_role_policy).Statement).Action == "sts:AssumeRole"
+    )
+    error_message = "Dev must support local releases without a GitHub OIDC provider."
   }
 }
 
@@ -629,6 +662,37 @@ run "streaming_api" {
   }
 }
 
+run "unpublished_endpoint" {
+  command = plan
+
+  module {
+    source = "../../modules/proxy-api"
+  }
+
+  variables {
+    environment              = "dev"
+    siwc_green_arn           = "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc:green"
+    public_endpoint_enabled  = true
+    permissions_boundary_arn = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary"
+    custom_domain_name       = "dev-aiws.ikuma.cloud"
+    throttling               = { rate = 1, burst = 5 }
+    usage_plan               = { daily_quota = 1000, clients = ["pi"] }
+    jwt = {
+      issuer   = "https://dev.tokens.sts.global.api.aws"
+      audience = "https://dev-aiws.ikuma.cloud"
+      subject  = "arn:aws:iam::741297776677:role/aiws-dev-jwt"
+    }
+  }
+
+  override_data {
+    target          = data.aws_lambda_alias.green[0]
+    override_during = plan
+    values          = { function_version = "$LATEST" }
+  }
+
+  expect_failures = [data.aws_lambda_alias.green[0]]
+}
+
 run "disabled_endpoint" {
   command = plan
 
@@ -658,6 +722,7 @@ run "disabled_endpoint" {
       jsondecode(aws_api_gateway_rest_api.proxy.body)["x-amazon-apigateway-endpoint-access-mode"] == "STRICT" &&
       jsondecode(aws_api_gateway_rest_api.proxy.body)["x-amazon-apigateway-security-policy"] == "SecurityPolicy_TLS13_1_2_PFS_PQ_2025_09" &&
       length(aws_api_gateway_base_path_mapping.proxy) == 0 && output.invoke_url == null &&
+      length(aws_lambda_permission.siwc) == 0 && length(data.aws_lambda_alias.green) == 0 &&
       aws_api_gateway_usage_plan.proxy.quota_settings[0].limit == 200 &&
       keys(aws_api_gateway_api_key.client) == ["pi"] &&
       aws_api_gateway_method_settings.defaults.settings[0].throttling_rate_limit == 0.5 &&
@@ -723,7 +788,7 @@ run "github_disabled" {
   }
 
   assert {
-    condition     = module.siwc_lambda.release_role_arn == null
-    error_message = "The shared Terraform role alone must not enable GitHub releases."
+    condition     = module.siwc_lambda.release_role_arn == "arn:aws:iam::741297776677:role/aiws-dev-siwc-release"
+    error_message = "Disabling GitHub must not disable local dev releases."
   }
 }

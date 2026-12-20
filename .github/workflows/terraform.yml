@@ -10,7 +10,7 @@ on:
         options: [stg, prod]
         required: true
       apply_plan:
-        description: Leave blank to plan. To apply, paste the reviewed plan digest for this commit.
+        description: Leave blank to plan. To apply, paste the 64-character apply_plan value from the reviewed Terraform summary.
         type: string
 
 permissions:
@@ -22,12 +22,8 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
-    if: github.ref == 'refs/heads/main' && contains(fromJSON('["stg","prod"]'), inputs.environment)
-    uses: $/.github/workflows/build-siwc.yml
-
   terraform:
-    needs: build
+    if: github.ref == 'refs/heads/main' && contains(fromJSON('["stg","prod"]'), inputs.environment)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     environment: aiws-${{ inputs.environment }}
@@ -46,10 +42,6 @@ jobs:
           version: "2026.12.9"
           install_args: python terraform
           cache: false
-      - uses: actions/download-artifact@v8.0.2
-        with:
-          name: siwc-lambda
-          path: target/lambda/aiws-siwc-lambda
       - id: target
         run: python scripts/aws_accounts.py "$TARGET" >> "$GITHUB_OUTPUT"
       - uses: aws-actions/configure-aws-credentials@v6.3.3

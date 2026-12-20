@@ -1,12 +1,26 @@
 # Release SIWC
 
-Terraform creates `aiws-<environment>-siwc` and points `blue` and `green` at its first
-published version. After that, [release code](#deploy-or-roll-back) locally for
-dev or through GitHub Actions. `blue` is for testing; the [Regional REST API](../proxy-api/)
-invokes only `green`.
+Terraform creates `aiws-<environment>-siwc` with an [inert placeholder](bootstrap)
+on `$LATEST`. It never publishes versions or creates aliases. [Release SIWC](#deploy-or-roll-back)
+publishes application code, tests `blue` and only then creates or updates `green`.
+The [Regional REST API](../proxy-api/) invokes only `green`.
 Only dev currently enables its domain mapping. Keep `public_endpoint_enabled = false`
 in the [selected root](../../environments/) for a first deployment or migration,
 then [enable access](#enable-the-endpoint) after verification.
+
+## Upgrade existing functions
+
+Pause releases and [update bootstrap](../../../bootstrap/DEPLOY.md#updates-and-deletion)
+first. Review the migration locally with the Terraform role. If Terraform manages
+`blue` and `green`, expect two **forget** actions, not deletions. The `removed`
+block preserves both targets. The CI workflow refuses state removal; apply that
+one-time plan locally. Check that the function switches to `publish = false`
+without code changes or replacement. Review the release role policy and, in dev,
+its new SSO trust. Verify both alias versions are unchanged after the apply.
+
+Future Terraform configuration updates affect `$LATEST`; a separate release
+is required to publish versioned settings. Function deletion is blocked. Do not
+use the Terraform role for [local releases](#local-working-tree-dev-only).
 
 ## Upgrade from two client credentials
 
@@ -42,16 +56,6 @@ Terraform can create the separate release role. Require approval in
 `aiws-<environment>` and restrict deployments to `main`. Approval allows
 running code with the Lambda execution role.
 
-Install the local tools from the repository root:
-
-```sh
-mise install
-rustup toolchain install --no-self-update
-```
-
-[Sign in with ChatGPT](#sign-in-with-chatgpt) to set the upstream access token.
-Never pass it to Terraform, GitHub Actions, or inference clients.
-
 For `stg` and `prod`, use [Terraform on GitHub Actions](../../../bootstrap/DEPLOY.md#terraform-on-github-actions-stg-and-prod)
 or run locally. For local deployment, select the matching [Terraform role](../../../bootstrap/DEPLOY.md#run-terraform-locally).
 Verify the caller is `assumed-role/aiws-<environment>-terraform/` in the target account.
@@ -61,20 +65,23 @@ environment=dev  # dev, stg, or prod
 root="terraform/environments/$environment"
 export AWS_REGION=ap-northeast-1
 aws sts get-caller-identity --query Arn --output text
-mise run --silent check
-mise run --silent rust:build:lambda
+mise install terraform
 terraform -chdir="$root" init -lockfile=readonly
 terraform -chdir="$root" plan
 ```
 
 After reviewing the plan, run `terraform -chdir="$root" apply`.
-Check `terraform -chdir="$root" output siwc_lambda` for both alias ARNs.
-GitHub releases also require a non-null `release_role_arn`.
+Check `terraform -chdir="$root" output siwc_lambda` for `release_role_arn`.
+`alias_arns` predicts names only; no aliases exist until a release.
+[Sign in with ChatGPT](#sign-in-with-chatgpt), then [deploy](#deploy-or-roll-back)
+and verify `green` before enabling the endpoint. Never pass the upstream token
+to Terraform, GitHub Actions, or inference clients.
 
 ## Sign in with ChatGPT
 
-Use AWS CLI v2 with target-account credentials that allow `ssm:PutParameter`, not the
-Terraform role. Export `AIWS_SIWC_HOST_ID` in your shell profile. If this host
+For sign-in and local builds, run `mise install` and `rustup toolchain install --no-self-update`
+from the repository root. Use AWS CLI v2 with target-account credentials that allow
+`ssm:PutParameter`, not the Terraform role. Export `AIWS_SIWC_HOST_ID` in your shell profile. If this host
 has no ID yet, run `python -m uuid` once and reuse the resulting UUIDv4.
 The task does not load `.env`.
 
@@ -189,9 +196,10 @@ unreserved executions are available. [Lambda requires 100 executions to remain u
 
 Once `green` supports both routes, set `public_endpoint_enabled = true` in the
 selected root and update the corresponding [mapping assertion](../../environments/dev/tests/siwc.tftest.hcl).
-Review and apply the plan. The mapping serves the stage at its custom domain
-without a stage prefix. Setting the flag to
-`false` removes the mapping without deleting the domain or certificate.
+Review and apply the plan. Terraform checks for a numbered `green` version before
+adding the six invocation grants and the domain mapping. The stage is served without
+a stage prefix. Setting the flag to `false` removes the grants and mapping without
+deleting the domain or certificate.
 The default `execute-api` endpoint stays disabled in both cases.
 
 With a [gateway key](#client-keys-and-usage) and [fresh JWT](../account-baseline/DEPLOY.md#request-a-proxy-jwt),
@@ -256,12 +264,22 @@ pi --model aiws-dev-siwc/gpt-6.3-astra
 
 ### Local working tree (dev only)
 
-Use the [dev Terraform profile](../../../bootstrap/DEPLOY.md#run-terraform-locally)
-from the repository root. Finish or cancel any pending dev release first:
-local runs do not share GitHub's concurrency lock.
+Use the dedicated dev release role, **not** the Terraform role. Only dev allows
+local SSO administrators to assume it. After applying the dev role changes, add
+this profile to `~/.aws/config` using your existing SSO source profile:
+
+```ini
+[profile 46ki75-aiws-dev-release]
+source_profile = 46ki75-aiws-dev
+role_arn = arn:aws:iam::741297776677:role/aiws-dev-siwc-release
+region = ap-northeast-1
+```
+
+Finish or cancel any pending dev release first: local runs do not share GitHub's
+concurrency lock. From the repository root:
 
 ```sh
-AWS_PROFILE=46ki75-aiws-dev-terraform mise run --silent siwc:deploy:dev:local
+AWS_PROFILE=46ki75-aiws-dev-release mise run --silent siwc:deploy:dev:local
 ```
 
 This builds the ARM64 ZIP from your working tree, including uncommitted changes.
@@ -271,11 +289,9 @@ GitHub approval, or Terraform apply. It does not [enable the endpoint](#enable-t
 
 ### GitHub Actions (dev, staging, and production)
 
-The [release role](release.tf) needs `lambda:UpdateAlias` on the SIWC function
-itself, not its alias ARNs. [UpdateAlias](https://docs.aws.amazon.com/lambda/latest/api/API_UpdateAlias.html)
-requires an unqualified function name. If upgrading an alias-only policy, apply
-the reviewed role policy change before dispatching a new release. Keep the
-domain mapping disabled until `green` is verified.
+Staging and production trust only the protected GitHub release workflow. The
+[release role](release.tf) needs `lambda:CreateAlias` and `lambda:UpdateAlias`
+on the SIWC function itself. Keep the domain mapping disabled until `green` is verified.
 
 Merge the release changes into `main`, update your checkout, and sign in to
 GitHub CLI with Actions write access:
@@ -298,20 +314,21 @@ In GitHub, run **Actions → Release SIWC → Run workflow** on `main`, select
 
 - **deploy** builds and checks the selected commit, then publishes the ZIP.
 - **rollback** skips the build. Enter the previous green version number from the
-  deployment summary in `rollback_version`.
+  deployment summary in `rollback_version`. The first release has no rollback target.
 
 ### Verify the release
 
-Local and GitHub releases move `blue` first and invoke it directly with a REST event
+Local and GitHub releases create or move `blue` first and invoke it with a REST event
 that lacks a gateway key ID. The test checks the executed version and a
 streamed `401` authentication error. It bypasses API Gateway and does not
 perform inference or verify the upstream token. If the test fails, `green` stays
-unchanged. Otherwise the [release script](../../../scripts/release_siwc.py) prints
-the previous `green` version for rollback and [conditionally updates the alias](https://docs.aws.amazon.com/lambda/latest/api/API_UpdateAlias.html).
+unchanged or absent. Otherwise the [release script](../../../scripts/release_siwc.py)
+records the previous `green` version, if any, then creates the alias or
+[updates it conditionally](https://docs.aws.amazon.com/lambda/latest/api/API_UpdateAlias.html).
 If the update result is unclear, check the live target before retrying:
 
 ```sh
 environment=stg  # dev, stg, or prod
-aws lambda get-alias --region ap-northeast-1 --function-name "aiws-$environment-siwc" \
+aws lambda get-alias --region ap-northeast-1 --function-name "aiws-$environment-siwc:green" \
   --name green --query FunctionVersion --output text
 ```

@@ -73,8 +73,9 @@ aws sts get-caller-identity --query Arn --output text
 
 Continue only if the ARN starts with
 `arn:aws:sts::741297776677:assumed-role/aiws-dev-terraform/`.
-For a first deployment, arrange [DNS validation](#proxy-domains), check the
-[regional logging role](#api-gateway-logging) and build the [Lambda package](../terraform/modules/siwc-lambda/DEPLOY.md#first-deployment).
+For a first deployment, arrange [DNS validation](#proxy-domains) and check the
+[regional logging role](#api-gateway-logging). Terraform does not need a Rust toolchain
+or an application package.
 Use the corresponding account, profile, and root for staging or production.
 
 ```sh
@@ -121,11 +122,18 @@ owner; do not overwrite a regional setting managed elsewhere.
 
 ## Guardrails
 
-The Terraform role can manage state, application storage, Lambda functions,
-log groups, proxy certificates and domains, regional REST APIs, keys, usage plans,
-and selected account settings. Treat it as trusted with application data:
-it can read gateway keys and change Lambda code. It cannot update the bootstrap
-stack, edit its own policies, or remove the [permissions boundary](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html).
+The Terraform role can provision the SIWC function and manage its configuration,
+concurrency, tags and API Gateway permissions on `green`. It has no direct grant
+for code updates, publishing versions, writing aliases, invoking or deleting the
+function. The [release role](../terraform/modules/siwc-lambda/release.tf) cannot
+create or configure the function.
+
+Still treat Terraform as privileged. It manages state, application roles and their
+trust, storage, logs, domains, APIs, keys and selected account settings. IAM cannot
+restrict `CreateFunction` to particular ZIP bytes. The Terraform workflow checks the
+inert placeholder against the plan before first creation. Protect workflow and
+infrastructure changes accordingly. Terraform cannot update the bootstrap stack,
+edit its own policies or remove the [permissions boundary](https://docs.aws.amazon.com/IAM/latest/UserGuide/access_policies_boundaries.html).
 
 Terraform attaches `ApplicationRoleBoundaryArn` to application roles. Its
 physical name remains `aiws-<environment>-siwc-boundary` to preserve existing
@@ -149,9 +157,9 @@ require `refs/heads/main` and the workflow name `Terraform`. Protect `main` and
 review changes to workflows; the name is not a unique file identifier.
 
 The `Release SIWC` workflow uses a [separate release role](../terraform/modules/siwc-lambda/DEPLOY.md).
-Each root enables that role when `GitHubOidcProvider` is `create` or
-`existing`. Setting it to `disabled` removes GitHub trust from the shared role;
-apply Terraform locally to remove the release role as well.
+Each root grants GitHub release access when `GitHubOidcProvider` is `create` or
+`existing`. After changing it to `disabled`, apply Terraform locally to remove
+GitHub release trust too. Dev keeps its SSO-only [local release role](../terraform/modules/siwc-lambda/DEPLOY.md#local-working-tree-dev-only).
 
 ## Terraform on GitHub Actions (stg and prod)
 
@@ -167,18 +175,23 @@ including account-wide federation and regional logging, before approval.
    values, outputs and Terraform diagnostics because they may contain secrets.
    Inspect a [local plan](#run-terraform-locally) for details or troubleshooting.
 3. To apply, run the workflow again for the same environment on the same commit,
-   paste the reviewed digest into `apply_plan`, and approve the environment.
-   The job replans and applies its own saved plan only if the changes still match.
+   paste the 64-character `apply_plan` value from the **Terraform plan** job
+   summary and approve the environment. Do not use an artifact digest. The job
+   replans and applies its own saved plan only if the changes still match.
    No plan or state is uploaded. Handle deletions, replacements and state removal
    locally after review.
 4. [Release SIWC](../terraform/modules/siwc-lambda/DEPLOY.md#deploy-or-roll-back)
    and verify `green` before enabling the domain mapping.
 
-Both workflows share a concurrency group per environment and a build without
-AWS credentials. Terraform uses the ZIP for initial creation only. Keep using
-local Terraform for dev.
+Both workflows share a concurrency group per environment to serialize changes.
+Only Release SIWC builds or downloads the application. Use local Terraform for dev.
 
 ## Updates and deletion
+
+**Upgrading from the shared Terraform and SIWC build:** update bootstrap in
+**each** account before using the new workflows. Keep the existing OIDC mode.
+This replaces `lambda:*` on the Terraform role and lets the release role create
+aliases. Then [hand off existing aliases](../terraform/modules/siwc-lambda/DEPLOY.md#upgrade-existing-functions).
 
 Redeploy bootstrap only to change state infrastructure, trust, or permissions
 outside the current guardrails. Use administrator credentials, not the Terraform

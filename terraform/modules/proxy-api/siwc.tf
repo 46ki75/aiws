@@ -89,8 +89,23 @@ locals {
   }
 }
 
+# The release creates green only after testing blue. Never expose $LATEST.
+data "aws_lambda_alias" "green" {
+  count = var.public_endpoint_enabled ? 1 : 0
+
+  function_name = var.siwc_green_arn
+  name          = "green"
+
+  lifecycle {
+    postcondition {
+      condition     = can(regex("^[1-9][0-9]*$", self.function_version))
+      error_message = "Release SIWC to a numbered green version before enabling the endpoint."
+    }
+  }
+}
+
 resource "aws_lambda_permission" "siwc" {
-  for_each = local.siwc_routes
+  for_each = var.public_endpoint_enabled ? local.siwc_routes : {}
 
   statement_id_prefix = "AllowApiGateway-${each.key}-"
   action              = "lambda:InvokeFunction"
@@ -100,5 +115,5 @@ resource "aws_lambda_permission" "siwc" {
   source_arn          = "${aws_api_gateway_stage.proxy.execution_arn}/POST${each.value.path}"
 
   # Don't allow the first invocation before the stage throttle is configured.
-  depends_on = [aws_api_gateway_method_settings.defaults]
+  depends_on = [aws_api_gateway_method_settings.defaults, data.aws_lambda_alias.green]
 }

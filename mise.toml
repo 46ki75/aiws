@@ -43,7 +43,7 @@ raw = true
 run = 'python -B scripts/login_siwc.py "${usage_environment?}"'
 
 [tasks."siwc:deploy:dev:local"]
-description = "Build this working tree and release directly to the dev Lambda using local AWS credentials"
+description = "Build this working tree and deploy directly using the aiws-dev-siwc-release role"
 env = { PYTHONDONTWRITEBYTECODE = "1" }
 raw = true
 run = [
