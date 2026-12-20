@@ -9,7 +9,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import Mock, call, patch
 
-from release_siwc import release
+from release_siwc import main, release
 
 
 class ReleaseTest(unittest.TestCase):
@@ -50,6 +50,27 @@ class ReleaseTest(unittest.TestCase):
         }
         self.client.invoke_with_response_stream.return_value = self.response
 
+    def test_dev_package_uses_the_verified_session(self):
+        session = Mock()
+        sts = Mock()
+        sts.get_caller_identity.return_value = {"Account": "741297776677"}
+        session.client.side_effect = {"sts": sts, "lambda": self.client}.__getitem__
+        main(session, ["aiws-dev-siwc", "--package", str(self.package)])
+        self.assertEqual(
+            self.client.update_function_code.call_args.kwargs["FunctionName"],
+            "aiws-dev-siwc",
+        )
+        self.assertEqual(self.client.update_alias.call_args.kwargs["Name"], "green")
+
+    def test_wrong_account_stops_before_lambda(self):
+        session = Mock()
+        session.client.return_value.get_caller_identity.return_value = {
+            "Account": "722285836028"
+        }
+        with self.assertRaisesRegex(SystemExit, "741297776677"):
+            main(session, ["aiws-dev-siwc", "--package", str(self.package)])
+        session.client.assert_called_once_with("sts")
+
     def test_deploy_checks_the_stream_before_moving_green(self):
         release(self.client, "siwc", package=self.package)
         self.client.update_function_code.assert_called_once_with(
@@ -57,13 +78,16 @@ class ReleaseTest(unittest.TestCase):
         )
         self.assertEqual(
             self.client.get_alias.call_args_list,
-            [call(FunctionName=f"siwc:{color}", Name=color) for color in ("green", "blue")],
+            [
+                call(FunctionName=f"siwc:{color}", Name=color)
+                for color in ("green", "blue")
+            ],
         )
         self.assertEqual(
             self.client.update_alias.call_args_list,
             [
                 call(
-                    FunctionName=f"{self.function_arn}:{color}",
+                    FunctionName="siwc",
                     Name=color,
                     FunctionVersion="13",
                     RevisionId=f"{color}-rev",
@@ -125,8 +149,11 @@ class ReleaseTest(unittest.TestCase):
         release(self.client, "siwc", rollback="11")
         self.client.update_function_code.assert_not_called()
         self.client.invoke_with_response_stream.assert_called_once()
-        self.assertEqual(
-            self.client.update_alias.call_args.kwargs["FunctionVersion"], "11"
+        self.client.update_alias.assert_called_with(
+            FunctionName="siwc",
+            Name="green",
+            FunctionVersion="11",
+            RevisionId="green-rev",
         )
 
     def test_invalid_rollback_does_not_move_either_alias(self):

@@ -385,12 +385,12 @@ run "bootstrap" {
     condition = jsondecode(aws_iam_role_policy.release[0].policy).Statement == [
       {
         Effect   = "Allow"
-        Action   = ["lambda:GetFunctionConfiguration", "lambda:UpdateFunctionCode", "lambda:PublishVersion"]
+        Action   = ["lambda:GetFunctionConfiguration", "lambda:UpdateFunctionCode", "lambda:PublishVersion", "lambda:UpdateAlias"]
         Resource = aws_lambda_function.siwc.arn
       },
       {
         Effect   = "Allow"
-        Action   = ["lambda:GetAlias", "lambda:UpdateAlias"]
+        Action   = "lambda:GetAlias"
         Resource = [aws_lambda_alias.siwc["blue"].arn, aws_lambda_alias.siwc["green"].arn]
       },
       {
@@ -399,7 +399,7 @@ run "bootstrap" {
         Resource = aws_lambda_alias.siwc["blue"].arn
       },
     ]
-    error_message = "Releases may publish code, manage the two aliases, and invoke only blue."
+    error_message = "UpdateAlias needs the unqualified SIWC function; restrict GetAlias to blue and green and invocation to blue."
   }
 }
 

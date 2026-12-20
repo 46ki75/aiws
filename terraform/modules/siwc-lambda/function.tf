@@ -53,7 +53,7 @@ resource "aws_lambda_function" "siwc" {
   depends_on = [aws_iam_role_policy.logs, aws_iam_role_policy.parameters]
 
   lifecycle {
-    # Only creation needs a local ZIP. Subsequent code releases belong to Actions.
+    # Terraform seeds the first version. Local dev and Actions releases manage subsequent code.
     ignore_changes = [filename, source_code_hash]
   }
 }
