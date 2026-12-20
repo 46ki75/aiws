@@ -149,12 +149,18 @@ account's `https://token.actions.githubusercontent.com` provider with audience
 `sts.amazonaws.com`. Restrict deployment branches and require approval for
 production in the [GitHub environment](https://docs.github.com/en/actions/how-tos/secure-your-work/security-harden-deployments/oidc-in-aws).
 
-GitHub receives the same infrastructure permissions as local Terraform.
-To assume `TerraformDeployRoleArn`, a job in `46ki75/aiws` must use the matching
-`aiws-<environment>` environment, `id-token: write`, and `sts.amazonaws.com`
-audience. The [OIDC trust conditions](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html#condition-keys-wif)
-require `refs/heads/main` and the workflow name `Terraform`. Protect `main` and
-review changes to workflows; the name is not a unique file identifier.
+The [OIDC trust conditions](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_policies_iam-condition-keys.html#condition-keys-wif)
+require the `Terraform` workflow in `46ki75/aiws` on `refs/heads/main`, with
+`id-token: write` and the `sts.amazonaws.com` audience. **Protect `main` before
+enabling planning.** The workflow name is not a unique file identifier, and
+state can contain API keys.
+
+- In staging and production, the plan job uses the branch subject without a GitHub
+  environment. Its `aiws-<environment>-terraform-plan` role shares Terraform's
+  resource scopes, but its permissions boundary permits only refresh reads, reading
+  state and managing the S3 lock file. It cannot write state or change infrastructure.
+- Only the job using the matching `aiws-<environment>` environment can assume
+  `TerraformDeployRoleArn` with the same infrastructure permissions as local Terraform.
 
 The `Release SIWC` workflow uses a [separate release role](../terraform/modules/siwc-lambda/DEPLOY.md).
 Each root grants GitHub release access when `GitHubOidcProvider` is `create` or
@@ -163,23 +169,24 @@ GitHub release trust too. Dev keeps its SSO-only [local release role](../terrafo
 
 ## Terraform on GitHub Actions (stg and prod)
 
-Start with `stg`. For each account, [deploy bootstrap](#deploy-bootstrap) manually
-with GitHub access enabled. If the provider does not exist, use `create`.
-Protect the matching `aiws-stg` or `aiws-prod` environment with required reviewers
-and restrict deployment to `main`. Check [first-deployment prerequisites](../terraform/modules/siwc-lambda/DEPLOY.md#first-deployment),
+Start with `stg`. Require reviewers for the matching `aiws-stg` or `aiws-prod`
+environment and restrict deployment to `main`. [Deploy bootstrap](#deploy-bootstrap)
+with GitHub access enabled. **Upgrading from the two-run workflow?** Update the
+stack once per account to create the plan role, preserving the existing OIDC mode.
+Check [first-deployment prerequisites](../terraform/modules/siwc-lambda/DEPLOY.md#first-deployment),
 including account-wide federation and regional logging, before approval.
 
-1. Run [Terraform](../.github/workflows/terraform.yml) on `main`, select the
-   environment and leave `apply_plan` blank. Approve the environment to plan.
-2. Review the commit, target and resource actions. Public logs omit attribute
-   values, outputs and Terraform diagnostics because they may contain secrets.
-   Inspect a [local plan](#run-terraform-locally) for details or troubleshooting.
-3. To apply, run the workflow again for the same environment on the same commit,
-   paste the 64-character `apply_plan` value from the **Terraform plan** job
-   summary and approve the environment. Do not use an artifact digest. The job
-   replans and applies its own saved plan only if the changes still match.
-   No plan or state is uploaded. Handle deletions, replacements and state removal
-   locally after review.
+1. Run [Terraform](../.github/workflows/terraform.yml) on `main` and select the
+   environment. The plan runs immediately. No changes means no approval or apply.
+2. Review the target, commit and resource actions in the plan job summary. Public
+   logs omit attribute values, output values and Terraform diagnostics. Inspect a
+   [local plan](#run-terraform-locally) for details. Handle deletions, replacements
+   and state removal locally after review.
+3. Approve the matching environment **in the same run** to apply, or reject it to
+   stop. The apply job replans the same commit and checks the resource and output
+   changes against the plan job's digest before applying its own saved plan.
+   No plan or state is uploaded. If the changes differ or an apply partially
+   succeeds, start a fresh run and review the new plan.
 4. [Release SIWC](../terraform/modules/siwc-lambda/DEPLOY.md#deploy-or-roll-back)
    and verify `green` before enabling the domain mapping.
 

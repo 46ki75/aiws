@@ -1,4 +1,4 @@
-"""Plan on a protected runner; never publish raw plans, state, or gateway keys."""
+"""Review resource actions and apply only a matching plan after approval."""
 
 import base64
 import hashlib
@@ -66,15 +66,20 @@ def check_function(root, change):
 
 
 def review(environment, commit, plan):
-    # Omit the plan timestamp and runner-specific metadata when comparing runs.
-    changes = sorted(plan["resource_changes"], key=lambda item: item["address"])
+    if plan["errored"] or not plan["complete"]:
+        raise SystemExit("Terraform did not produce a complete plan.")
+    changes = sorted(plan.get("resource_changes", []), key=lambda item: item["address"])
+    lines = []
     for item in changes:
         actions = item["change"]["actions"]
-        if actions != ["no-op"]:
-            print(f"{','.join(actions)} {item['address']}")
+        if actions == ["no-op"]:
+            continue
+        line = f"{','.join(actions)} {item['address']}"
+        print(line)
+        lines.append(f"    {line}")
         if any(action in ("delete", "forget") for action in actions):
             raise SystemExit("Review destructive or state-removal changes locally.")
-        if actions != ["no-op"] and item.get("mode") != "data":
+        if item.get("mode") != "data":
             if item["type"] == "aws_lambda_alias":
                 raise SystemExit("Only a SIWC release may manage Lambda aliases.")
             if item["type"] == "aws_lambda_function":
@@ -97,41 +102,53 @@ def review(environment, commit, plan):
                 raise SystemExit(
                     "The regional API Gateway logging role is already managed."
                 )
-    payload = [environment, commit, changes, plan.get("output_changes", {})]
-    return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    if not plan["applyable"]:
+        return None, "No changes. Skipping apply."
+
+    # Compare the changes, not runner-specific metadata or the plan timestamp.
+    outputs = plan.get("output_changes", {})
+    payload = [environment, commit, changes, outputs]
+    digest = hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()
+    output_count = sum(c["actions"] != ["no-op"] for c in outputs.values())
+    summary = "\n".join(
+        [
+            f"Resource actions: {len(lines)} · Output changes: {output_count} · Values omitted.\n",
+            *lines,
+            f"\nReview before approving `aiws-{environment}` to apply.",
+        ]
+    )
+    return digest, summary
 
 
-def run(environment, commit, apply_plan):
+def run(environment, commit, reviewed_digest=None):
     if environment not in ("stg", "prod"):
         raise SystemExit("Expected stg or prod")
-    if apply_plan and not re.fullmatch(r"[0-9a-f]{64}", apply_plan):
-        raise SystemExit(
-            "Use the 64-character apply_plan value from the Terraform plan summary."
-        )
+    if reviewed_digest is not None and not re.fullmatch(
+        r"[0-9a-f]{64}", reviewed_digest
+    ):
+        raise SystemExit("Missing or invalid plan digest from the plan job.")
     root = f"terraform/environments/{environment}"
     with tempfile.TemporaryDirectory() as directory:
         path = Path(directory) / "review.tfplan"
         terraform(root, "init", "-input=false", "-lockfile=readonly")
         terraform(root, "plan", "-input=false", "-lock-timeout=2m", f"-out={path}")
         plan = json.loads(terraform(root, "show", "-json", str(path)))
-        digest = review(environment, commit, plan)
-        print(f"{environment} at {commit} · plan digest: {digest}", flush=True)
-        if not apply_plan:
-            if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
-                with Path(summary).open("a") as output:
-                    print(
-                        f"### Terraform plan: {environment} at `{commit}`", file=output
-                    )
-                    print(
-                        f"\nReview the resource actions in the log, then copy `apply_plan`:\n\n```\n{digest}\n```",
-                        file=output,
-                    )
+        digest, summary = review(environment, commit, plan)
+        if reviewed_digest is None:
+            with Path(os.environ["GITHUB_STEP_SUMMARY"]).open("a") as output:
+                print(f"### Terraform plan: {environment} at `{commit}`\n", file=output)
+                print(summary, file=output)
+            with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+                if digest is None:
+                    print("changes=false", file=output)
+                else:
+                    print(f"changes=true\ndigest={digest}", file=output)
             return
-        if apply_plan != digest:
-            raise SystemExit("The plan, target, or commit changed. Review a new plan.")
+        if reviewed_digest != digest:
+            raise SystemExit("The plan, target, or commit changed. Start a new run.")
         terraform(root, "apply", "-input=false", "-lock-timeout=2m", str(path))
         print(f"Applied the reviewed {environment} plan.")
 
 
 if __name__ == "__main__":
-    run(os.environ["TARGET"], os.environ["GITHUB_SHA"], os.environ["APPLY_PLAN"])
+    run(os.environ["TARGET"], os.environ["GITHUB_SHA"], os.getenv("REVIEWED_DIGEST"))
