@@ -18,7 +18,7 @@ get_template() {
 deploy() {
   aws cloudformation deploy --stack-name "$stack" --template-file "$1" \
     --capabilities CAPABILITY_NAMED_IAM --tags Project=aiws Environment="$environment" \
-    --parameter-overrides Environment="$environment" GitHubOidcProvider="$github" "${@:2}"
+    --parameter-overrides GitHubOidcProvider="$github" "${@:2}"
 }
 add_import() {
   printf 'import {\n  to = %s\n  id = "%s"\n}\n' "$1" "$2" >> "$work/imports.tf"
@@ -66,7 +66,8 @@ awk '/^  [A-Za-z0-9]+:$/ {move = 0}
   {print}
   END {if (n != 4) exit 1}' "$work/old.yaml" > "$work/retain.yaml"
 if ! cmp -s "$work/old.yaml" "$work/retain.yaml"; then
-  deploy "$work/retain.yaml" ApiGatewayLogsRole="$logging"
+  # Only the legacy template has an Environment parameter.
+  deploy "$work/retain.yaml" Environment="$environment" ApiGatewayLogsRole="$logging"
 fi
 
 # Never remove resources unless the deployed template actually protects them.
