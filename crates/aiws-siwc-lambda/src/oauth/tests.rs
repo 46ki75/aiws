@@ -1,0 +1,159 @@
+use axum::{Json, http::StatusCode, response::IntoResponse};
+use serde_json::{Value, json};
+
+use super::*;
+use crate::aws_test::{Aws, ok, rejected};
+
+const TABLE: &str = "test-oauth";
+
+impl Aws {
+    fn credentials(&self) -> Credentials {
+        Credentials {
+            table: Some((Client::new(&self.config), TABLE.into())),
+            legacy: Some((
+                aws_sdk_ssm::Client::new(&self.config),
+                "test-access-token".into(),
+            )),
+        }
+    }
+
+    fn oauth_update(&mut self, owner: Uuid) -> Result<Value> {
+        let request = self.request("DynamoDB_20120810.UpdateItem")?;
+        assert_eq!(request["TableName"], TABLE);
+        assert_eq!(request["Key"], json!({"id":{"S":"active"}}));
+        assert_eq!(
+            request["ExpressionAttributeValues"][":owner"]["S"],
+            owner.to_string()
+        );
+        Ok(request)
+    }
+}
+
+#[tokio::test]
+async fn only_an_absent_grant_may_load_the_legacy_parameter() -> Result<()> {
+    let mut aws = Aws::start(vec![
+        ok(),
+        Json(json!({"Parameters":[{"Name":"test-access-token","Value":"manual","Type":"SecureString"}]})).into_response(),
+        Json(json!({"Item":{"revoked":{"BOOL":true}}})).into_response(),
+        Json(json!({"Item":{"claim_id":{"S":"busy"}}})).into_response(),
+        Json(json!({"Item":{"id":{"S":"active"}}})).into_response(),
+        StatusCode::FORBIDDEN.into_response(),
+    ]).await?;
+    let store = aws.credentials();
+    assert!(matches!(store.load().await?, Grant::Manual(value) if value == "manual"));
+    let read = aws.request("DynamoDB_20120810.GetItem")?;
+    assert_eq!(read["ConsistentRead"], true);
+    assert_eq!(read["TableName"], TABLE);
+    assert_eq!(read["Key"], json!({"id":{"S":"active"}}));
+    assert!(
+        !read["ProjectionExpression"]
+            .as_str()
+            .expect("projection")
+            .contains("refresh_token")
+    );
+    let legacy = aws.request("AmazonSSM.GetParameters")?;
+    assert_eq!(legacy["WithDecryption"], true);
+    assert!(matches!(store.load().await?, Grant::Revoked));
+    assert!(matches!(store.load().await?, Grant::Busy));
+    assert!(store.load().await.is_err());
+    assert!(store.load().await.is_err());
+    for _ in 0..4 {
+        aws.request("DynamoDB_20120810.GetItem")?;
+    }
+    assert!(aws.calls.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn claims_pin_the_observed_registration_and_revision() -> Result<()> {
+    let mut aws = Aws::start(vec![
+        Json(json!({"Item":{"client_id":{"S":"client_1"},"revision":{"S":"before"},"access_token":{"S":"old"},"refresh_at":{"N":"11"},"expires_at":{"N":"12"}}})).into_response(),
+        rejected(json!({})),
+    ]).await?;
+    let store = aws.credentials();
+    let Grant::Active(attempt, Some(access)) = store.load().await? else {
+        bail!("expected a grant")
+    };
+    assert_eq!((access.refresh_at, access.expires_at), (11, 12));
+    assert!(matches!(store.claim(&attempt).await?, Claim::Changed));
+    aws.request("DynamoDB_20120810.GetItem")?;
+    let request = aws.oauth_update(attempt.owner)?;
+    assert_eq!(
+        request["ExpressionAttributeValues"][":version"]["S"],
+        "before"
+    );
+    assert_eq!(
+        request["ExpressionAttributeValues"][":client"]["S"],
+        "client_1"
+    );
+    assert_eq!(
+        request["ConditionExpression"],
+        "revision = :version AND client_id = :client AND attribute_exists(refresh_token) AND attribute_not_exists(revoked) AND (attribute_not_exists(claim_id) OR claim_id = :owner)"
+    );
+    assert!(aws.calls.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn rotation_publishes_both_tokens_only_for_the_owner_and_acknowledges_lost_replies()
+-> Result<()> {
+    let attempt = Attempt::new("client".into(), "old".into())?;
+    let owner = attempt.owner;
+    let mut aws = Aws::start(vec![
+        Json(json!({"Attributes":{"claim_id":{"S":owner.to_string()},"refresh_token":{"S":"previous"}}})).into_response(),
+        ok(),
+        rejected(json!({"revision":{"S":owner.to_string()}})),
+        rejected(json!({"revision":{"S":"new-login"}})),
+    ]).await?;
+    let store = aws.credentials();
+    assert!(matches!(store.claim(&attempt).await?, Claim::Acquired(token) if token == "previous"));
+    let rotation = Update::Rotate(
+        "next".into(),
+        Some(Access {
+            token: "new".into(),
+            refresh_at: 40,
+            expires_at: 45,
+        }),
+    );
+    assert!(store.finish(owner, &rotation).await?);
+    assert!(store.finish(owner, &rotation).await?);
+    assert!(!store.finish(owner, &rotation).await?);
+    let claim = aws.oauth_update(owner)?;
+    assert_eq!(claim["UpdateExpression"], "SET claim_id = :owner");
+    for _ in 0..3 {
+        let write = aws.oauth_update(owner)?;
+        assert_eq!(write["ConditionExpression"], "claim_id = :owner");
+        assert_eq!(write["ReturnValuesOnConditionCheckFailure"], "ALL_OLD");
+        assert_eq!(write["ExpressionAttributeValues"][":next"]["S"], "next");
+        assert_eq!(write["ExpressionAttributeValues"][":access"]["S"], "new");
+        assert_eq!(write["ExpressionAttributeValues"][":expiry"]["N"], "45");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn transient_and_terminal_outcomes_do_not_restore_consumed_tokens() -> Result<()> {
+    let owner = Uuid::new_v4();
+    let mut aws = Aws::start(vec![ok(), ok(), ok()]).await?;
+    let store = aws.credentials();
+    for update in [
+        Update::Keep,
+        Update::Revoke,
+        Update::Rotate("replacement".into(), None),
+    ] {
+        assert!(store.finish(owner, &update).await?);
+        let request = aws.oauth_update(owner)?;
+        assert_eq!(request["ConditionExpression"], "claim_id = :owner");
+        let expression = request["UpdateExpression"].as_str().expect("expression");
+        match update {
+            Update::Keep => assert_eq!(expression, "SET revision = :owner REMOVE claim_id"),
+            Update::Revoke => assert!(
+                expression.contains("revoked = :yes REMOVE claim_id, refresh_token, access_token")
+            ),
+            Update::Rotate(..) => {
+                assert!(expression.contains("refresh_token = :next REMOVE claim_id, access_token"))
+            }
+        }
+    }
+    Ok(())
+}

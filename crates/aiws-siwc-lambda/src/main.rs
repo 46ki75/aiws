@@ -2,10 +2,14 @@
 
 use std::process::ExitCode;
 
+#[cfg(all(test, unix))]
+mod aws_test;
 #[cfg(unix)]
 mod gateway;
 #[cfg(unix)]
 mod history;
+#[cfg(unix)]
+mod oauth;
 #[cfg(unix)]
 mod parameters;
 

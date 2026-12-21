@@ -45,7 +45,7 @@ mod tests;
 pub use proxy::{
     GatewayAuthorized, InferenceProxy, RefreshSpawner,
     history::{ThreadCursor, ThreadError, ThreadStore},
-    seed_redis, serve,
+    oauth, seed_redis, serve,
 };
 
 #[derive(Serialize)]
