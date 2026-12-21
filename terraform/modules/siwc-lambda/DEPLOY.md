@@ -4,9 +4,12 @@ Terraform creates `aiws-<environment>-siwc` with an [inert placeholder](bootstra
 on `$LATEST`. It never publishes versions or creates aliases. [Release SIWC](#deploy-or-roll-back)
 publishes application code, tests `blue` and only then creates or updates `green`.
 The [Regional REST API](../proxy-api/) invokes only `green`.
-For a first deployment or migration, set `public_endpoint_enabled = false` in the
-[selected root](../../environments/), then [enable access](#enable-the-endpoint)
-after verifying `green`.
+
+For a first deployment or a migration that requires downtime, set
+`public_endpoint_enabled = false` in the [selected root](../../environments/),
+then [enable access](#enable-the-endpoint) after verifying `green`.
+For the [in-place migration from SSM](#migrate-from-an-ssm-access-token), leave
+`public_endpoint_enabled` unchanged.
 
 ## Upgrade existing functions
 
@@ -404,7 +407,7 @@ GitHub approval, or Terraform apply. It does not [enable the endpoint](#enable-t
 
 Staging and production trust only the protected GitHub release workflow. The
 [release role](release.tf) needs `lambda:CreateAlias` and `lambda:UpdateAlias`
-on the SIWC function itself. Keep the domain mapping disabled until `green` is verified.
+on the SIWC function itself.
 
 Merge the release changes into `main`, update your checkout, and sign in to
 GitHub CLI with Actions write access:
@@ -417,10 +420,10 @@ mise run --silent siwc:deploy stg  # dev, stg, or prod
 The task checks for uncommitted release files and verifies that `HEAD` matches
 GitHub's `main`. It starts [Release SIWC](https://github.com/46ki75/aiws/actions/workflows/release-siwc.yml),
 which builds the remote commit, not a local ZIP. Check the run's commit, approve
-the matching `aiws-<environment>` job, and wait for `green` to be updated
-before enabling the domain mapping. The task does not wait for the workflow
-or apply Terraform. `siwc:deploy:dev` is shorthand for `siwc:deploy dev`;
-both deploy GitHub's `main`, not your working tree.
+the matching `aiws-<environment>` job, and [verify `green`](#verify-the-release).
+The task does not wait for the workflow or apply Terraform. `siwc:deploy:dev`
+is shorthand for `siwc:deploy dev`; both deploy GitHub's `main`, not your
+working tree.
 
 In GitHub, run **Actions → Release SIWC → Run workflow** on `main`, select
 `dev`, `stg` or `prod`, then choose the operation:
