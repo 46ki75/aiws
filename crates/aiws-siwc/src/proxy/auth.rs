@@ -360,6 +360,11 @@ impl Session {
         refresh_token: &str,
     ) -> Result<HeaderValue, Failure> {
         let started = Instant::now();
+        // A successful conditional claim confirms the current revision even
+        // when a lost reply was retried after the previous cache deadline.
+        if let Some(deadline) = &mut self.reload_at {
+            *deadline = started + RECHECK;
+        }
         let issued_at = unix_time();
         let (update, result) = match self.exchange(&attempt.client_id, refresh_token).await {
             Ok(response) => {

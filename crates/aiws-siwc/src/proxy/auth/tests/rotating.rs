@@ -194,6 +194,25 @@ async fn lost_claim_and_commit_replies_do_not_repeat_the_exchange() -> Result<()
 }
 
 #[tokio::test]
+async fn resuming_a_lost_claim_after_the_cache_deadline_uses_the_new_token() -> Result<()> {
+    let store = Shared::default();
+    store.replace(INITIAL, None).await;
+    store.0.lock().await.lost_claim = true;
+    let endpoint =
+        MockEndpoint::start(CLIENT, [Step::success(INITIAL, "fresh", "rotated")]).await?;
+    let auth = store.worker(&endpoint).await?;
+    assert_eq!(auth.header(None).await, Err(Failure::Storage));
+    let owner = store.0.lock().await.owner.expect("persisted claim");
+    tokio::time::pause();
+    tokio::time::advance(RECHECK + RETRY_DELAY).await;
+    tokio::time::resume();
+    let header = auth.header(None).await;
+    assert_eq!(store.0.lock().await.revision, owner.to_string());
+    assert_eq!(header.expect("already committed"), "Bearer fresh");
+    Ok(())
+}
+
+#[tokio::test]
 async fn interrupted_exchange_never_replays_and_new_login_recovers_warm_workers() -> Result<()> {
     let store = Shared::default();
     store.replace(INITIAL, None).await;
