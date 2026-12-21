@@ -48,7 +48,7 @@ class LoginCliTest(unittest.TestCase):
             with redirect_stdout(io.StringIO()):
                 register(
                     "test-table",
-                    "previous",
+                    {"id": "active", "revision": {"S": "previous"}},
                     {
                         "client_id": "test_client",
                         "refresh_token": "synthetic-refresh",
@@ -94,7 +94,7 @@ class LoginTest(unittest.TestCase):
             b"741297776677",
             b'["green"]',
             b'{"table":"aiws-dev-oauth"}',
-            b'{"revision":null}',
+            b'{"id":null,"revision":null}',
         ]
         self.read.side_effect = [
             *self.legacy,
@@ -109,7 +109,7 @@ class LoginTest(unittest.TestCase):
             b"741297776677",
             b'["green"]',
             b'{"table":"aiws-dev-oauth"}',
-            b'{"revision":"prior"}',
+            b'{"id":"active","revision":{"S":"prior"}}',
             json.dumps(self.credentials).encode(),
             *self.rotating[:3],
         ]
@@ -227,7 +227,9 @@ class LoginTest(unittest.TestCase):
         self.assertIn("$LATEST", self.read.call_args_list[2].args[0])
         read = self.read.call_args_list[3].args[0]
         self.assertIn("--consistent-read", read)
-        self.assertEqual(read[read.index("--projection-expression") + 1], "revision")
+        self.assertEqual(
+            read[read.index("--projection-expression") + 1], "id, revision"
+        )
         args = self.write.call_args.args[0]
         self.assertEqual(
             args[args.index("--condition-expression") + 1], "attribute_not_exists(id)"
@@ -237,11 +239,39 @@ class LoginTest(unittest.TestCase):
             int(item["expires_at"]["N"]) - int(item["refresh_at"]["N"]), 60
         )
 
+    def test_recovery_requires_an_existing_grant_that_is_still_unversioned(self):
+        for candidate in (False, True):
+            target = (
+                [self.rotating[0], self.rotating[2]] if candidate else self.rotating[:3]
+            )
+            for conflict in (False, True):
+                with self.subTest(candidate=candidate, conflict=conflict):
+                    self.read.side_effect = [
+                        *target,
+                        b'{"id":"active","revision":null}',
+                        json.dumps(self.credentials).encode(),
+                        *target,
+                    ]
+                    self.write.reset_mock()
+                    self.write.return_value.returncode = int(conflict)
+                    if conflict:
+                        with self.assertRaisesRegex(SystemExit, "concurrent rotation"):
+                            login(candidate=candidate)
+                    else:
+                        login(candidate=candidate)
+                    self.write.assert_called_once()
+                    args = self.write.call_args.args[0]
+                    self.assertEqual(
+                        args[args.index("--condition-expression") + 1],
+                        "attribute_exists(id) AND attribute_not_exists(revision)",
+                    )
+                    self.assertNotIn("--expression-attribute-values", args)
+
     def test_candidate_login_replaces_a_tombstone_even_if_green_uses_ssm(self):
         latest = [self.rotating[0], self.rotating[2]]
         self.read.side_effect = [
             *latest,
-            b'{"revision":"revoked"}',
+            b'{"id":"active","revision":{"S":"revoked"}}',
             json.dumps(self.credentials).encode(),
             *latest,
         ]

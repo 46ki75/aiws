@@ -63,9 +63,9 @@ def destination(environment, *, candidate):
     return table
 
 
-def revision(table):
-    # Read only the revision, never either token. If a refresh or another login
-    # wins during browser sign-in, don't overwrite that newer grant.
+def grant_metadata(table):
+    # Project the key too: an existing item without a revision needs a
+    # different write condition from a missing item. Never read either token.
     item = query(
         "dynamodb",
         "get-item",
@@ -75,10 +75,10 @@ def revision(table):
         "--key",
         '{"id":{"S":"active"}}',
         "--projection-expression",
-        "revision",
-        expression="{revision:Item.revision.S}",
+        "id, revision",
+        expression="{id:Item.id.S,revision:Item.revision}",
     )
-    return item["revision"]
+    return item if item["id"] is not None else None
 
 
 def token(credentials, name):
@@ -115,13 +115,19 @@ def register(table, prior, credentials, access, *, issued_at=None):
         "refresh_at": {"N": str(expires - min(60, max(1, lifetime // 10)))},
         "expires_at": {"N": str(expires)},
     }
-    condition = ["--condition-expression", "attribute_not_exists(id)"]
-    if prior is not None:
+    if prior is None:
+        condition = ["--condition-expression", "attribute_not_exists(id)"]
+    elif prior["revision"] is None:
+        condition = [
+            "--condition-expression",
+            "attribute_exists(id) AND attribute_not_exists(revision)",
+        ]
+    else:
         condition = [
             "--condition-expression",
             "revision = :prior",
             "--expression-attribute-values",
-            json.dumps({":prior": {"S": prior}}),
+            json.dumps({":prior": prior["revision"]}),
         ]
     # AWS CLI v2 rejects --cli-input-json on a pipe. Send only --item via stdin.
     result = subprocess.run(
@@ -152,7 +158,7 @@ def login(environment="dev", *, candidate=False):
     if not os.environ.get("AIWS_SIWC_HOST_ID"):
         raise SystemExit("Set AIWS_SIWC_HOST_ID to this host's stable UUIDv4")
     table = destination(environment, candidate=candidate)
-    prior = revision(table) if table is not None else None
+    prior = grant_metadata(table) if table is not None else None
     # Capture only stdout: the browser prompt and fallback URL go to stderr.
     raw = subprocess.check_output(
         ["cargo", "run", "--locked", "--quiet", "-p", "aiws-siwc", "--", "login"]
