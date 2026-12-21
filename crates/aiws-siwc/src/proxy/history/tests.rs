@@ -63,12 +63,16 @@ impl ThreadStore for TestHistory {
                 assert_eq!(saved.head.id(), previous);
                 assert_eq!(saved.owner.as_deref(), Some(cursor.id()));
             }
-            *snapshot = data.map(|data| Snapshot {
+            // Lambda leaves the old head claimed until expiry if it cannot publish.
+            let Some(data) = data else {
+                return false;
+            };
+            *snapshot = Some(Snapshot {
                 head: cursor.clone(),
                 owner: None,
                 data,
             });
-            snapshot.is_some()
+            true
         })
     }
 
@@ -100,7 +104,7 @@ fn bounds_both_sides_of_zstd_history_storage() -> Result<()> {
 }
 
 #[tokio::test]
-async fn oversized_completions_retire_the_previous_snapshot() {
+async fn oversized_completions_spend_the_claim_without_publishing_a_successor() {
     let store = Arc::new(TestHistory::default());
     let turn = Turn::create(store.clone());
     let first = turn.id().to_owned();
@@ -110,10 +114,12 @@ async fn oversized_completions_retire_the_previous_snapshot() {
         .expect("first turn");
     let second = next.id().to_owned();
     next.commit("x".repeat(ThreadCursor::MAX_BYTES)).await;
-    for id in [first, second] {
-        assert_eq!(
-            Turn::resume::<Value>(store.clone(), &id).await.err(),
-            Some(ThreadError::Missing)
-        );
-    }
+    assert_eq!(
+        Turn::resume::<Value>(store.clone(), &first).await.err(),
+        Some(ThreadError::Busy)
+    );
+    assert_eq!(
+        Turn::resume::<Value>(store, &second).await.err(),
+        Some(ThreadError::Missing)
+    );
 }

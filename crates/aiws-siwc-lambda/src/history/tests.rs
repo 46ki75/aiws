@@ -190,6 +190,21 @@ async fn rejects_contended_spent_expired_and_foreign_cursors_before_s3() -> Resu
 }
 
 #[tokio::test]
+async fn absent_snapshot_neither_publishes_nor_releases_the_claim() -> Result<()> {
+    let mut aws = Aws::start(vec![ok(), "snapshot".into_response()]).await?;
+    let store = aws.history().scoped("alice".into());
+    let first = ThreadCursor::create();
+    let next = ThreadCursor::continuation(first.id()).expect("valid cursor");
+    assert_eq!(store.claim(&next).await, Ok(b"snapshot".to_vec()));
+    aws.update(&next, "alice")?;
+    assert_eq!(aws.calls.try_recv()?.0.method, "GET");
+
+    assert!(!store.commit(&next, None).await);
+    assert!(aws.calls.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn failed_upload_cannot_publish_and_failed_read_releases_only_its_owner() -> Result<()> {
     let mut aws = Aws::start(vec![
         StatusCode::FORBIDDEN.into_response(),
