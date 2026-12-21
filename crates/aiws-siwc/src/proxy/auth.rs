@@ -1,9 +1,6 @@
 //! Per-registration refresh state and in-memory access tokens for the proxy.
 
 use std::{
-    collections::BTreeMap,
-    env,
-    io::{self, IsTerminal, Read, Write},
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -19,22 +16,15 @@ use url::Url;
 use uuid::Uuid;
 
 use oauth::{Access, Attempt, Claim, Grant, OAuthStore, Update};
-use store::{Seed, Store};
 
 use super::RefreshSpawner;
 use crate::{ISSUER, PLAN_SCOPE, RESOURCE};
 
-const ACCESS_TOKEN: &str = "AIWS_SIWC_ACCESS_TOKEN";
-pub(super) const REDIS_URL: &str = "REDIS_URL";
-const KV_URL: &str = "KV_URL";
-const SETTINGS: [&str; 3] = [ACCESS_TOKEN, REDIS_URL, KV_URL];
-const MAX_IMPORT_BYTES: u64 = 1024 * 1024;
 const RECHECK: Duration = Duration::from_secs(60);
 const RETRY_DELAY: Duration = Duration::from_secs(10);
 const CONTENTION_DELAY: Duration = Duration::from_secs(1);
 
 pub mod oauth;
-mod store;
 #[cfg(test)]
 mod tests;
 
@@ -48,23 +38,13 @@ enum Mode {
 }
 
 impl Authorization {
-    pub(super) async fn from_settings(mut settings: BTreeMap<String, String>) -> Result<Self> {
-        if let Some(token) = settings.remove(ACCESS_TOKEN) {
-            return Self::from_access_token(&token);
-        }
-        let redis_url = settings.remove(REDIS_URL).context(
-            "Set REDIS_URL for automatic refresh, or AIWS_SIWC_ACCESS_TOKEN for manual mode",
-        )?;
-        Self::rotating(Store::active(&redis_url).await?, None)
+    pub(super) fn from_env() -> Result<Self> {
+        let token = std::env::var("AIWS_SIWC_ACCESS_TOKEN")
+            .context("AIWS_SIWC_ACCESS_TOKEN is required")?;
+        Self::from_access_token(&token)
     }
 
     pub(super) fn for_gateway(store: impl OAuthStore + 'static) -> Result<Self> {
-        // Load only for authenticated requests and explicit release probes.
-        // A tombstone must not crash the runtime before it can return a 401.
-        Self::rotating(store, Some(Instant::now()))
-    }
-
-    fn rotating(store: impl OAuthStore + 'static, reload_at: Option<Instant>) -> Result<Self> {
         let endpoint = Url::parse(&format!("{ISSUER}/api/accounts/oauth/token"))?;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -72,8 +52,9 @@ impl Authorization {
             .timeout(Duration::from_secs(15))
             .build()
             .context("Cannot initialize the refresh HTTP client")?;
-        let mut session = Session::new(store, http, endpoint);
-        session.reload_at = reload_at;
+        // Defer storage reads to authenticated requests and release probes.
+        // A revoked grant must not crash the runtime before it can return a 401.
+        let session = Session::new(store, http, endpoint);
         Ok(Self(Mode::Refresh(Arc::new(Mutex::new(session)))))
     }
 
@@ -125,14 +106,10 @@ impl Authorization {
                     return false;
                 }
                 if let Some((owner, _)) = &session.pending {
-                    // Only gateway stores report an authoritative, unclaimed
-                    // revision. It either confirms our write or fences it out.
-                    if session.reload_at.is_none() {
-                        return false;
-                    }
+                    // The unclaimed revision either confirms our write or fences it out.
                     if attempt.version != owner.to_string() {
                         let now = Instant::now();
-                        session.reload_at = Some(now);
+                        session.reload_at = now;
                         session.retry_at = now;
                     }
                     session.pending = None;
@@ -150,80 +127,6 @@ impl Authorization {
             session.flush().await?;
         }
         Ok(())
-    }
-}
-
-/// Imports login JSON from stdin, storing only the issued client ID and refresh token in Redis.
-pub async fn seed_redis() -> Result<()> {
-    let stdin = io::stdin();
-    ensure!(
-        !stdin.is_terminal(),
-        "Pipe the credential JSON from aiws-siwc login: aiws-siwc login | aiws-siwc redis"
-    );
-    let mut settings = load_process_settings(&[])?;
-    let url = settings
-        .remove(REDIS_URL)
-        .context("Set REDIS_URL or KV_URL")?;
-    let credentials = read_import(stdin.lock())?;
-    let status = Store::activate(&url, &credentials.client_id, &credentials.refresh_token).await?;
-    if status == Seed::Existing {
-        eprintln!("Selected the existing Redis session without overwriting its refresh token.");
-    }
-    writeln!(io::stdout().lock(), "{}", credentials.client_id)
-        .context("Cannot write the selected client ID to stdout")?;
-    Ok(())
-}
-
-#[derive(Deserialize)]
-struct ImportedCredentials {
-    client_id: String,
-    refresh_token: String,
-    scope: Option<String>,
-}
-
-fn read_import(input: impl Read) -> Result<ImportedCredentials> {
-    let mut json = Vec::new();
-    input
-        .take(MAX_IMPORT_BYTES + 1)
-        .read_to_end(&mut json)
-        .context("Cannot read credential JSON from stdin")?;
-    ensure!(
-        json.len() as u64 <= MAX_IMPORT_BYTES,
-        "Credential JSON is too large"
-    );
-    let credentials: ImportedCredentials = serde_json::from_slice(&json).context(
-        "Expected credential JSON with client_id and refresh_token from aiws-siwc login",
-    )?;
-    ensure!(
-        credentials.scope.as_deref().is_none_or(|scope| scope
-            .split_ascii_whitespace()
-            .any(|scope| scope == PLAN_SCOPE)),
-        "ChatGPT plan usage was not granted; sign in again and grant it"
-    );
-    Ok(credentials)
-}
-
-pub(super) fn load_process_settings(extra: &[&str]) -> Result<BTreeMap<String, String>> {
-    let mut settings = BTreeMap::new();
-    for &key in SETTINGS.iter().chain(extra) {
-        match env::var(key) {
-            Ok(value) => {
-                settings.insert(key.to_owned(), value);
-            }
-            Err(env::VarError::NotPresent) => {}
-            Err(error) => return Err(error).with_context(|| format!("Cannot read {key}")),
-        }
-    }
-    apply_redis_url_fallback(&mut settings);
-    Ok(settings)
-}
-
-fn apply_redis_url_fallback(settings: &mut BTreeMap<String, String>) {
-    // KV_URL is the alternate TCP URL supplied by the Upstash Marketplace integration.
-    let redis_url = settings.remove(REDIS_URL).filter(|url| !url.is_empty());
-    let kv_url = settings.remove(KV_URL).filter(|url| !url.is_empty());
-    if let Some(url) = redis_url.or(kv_url) {
-        settings.insert(REDIS_URL.to_owned(), url);
     }
 }
 
@@ -252,8 +155,7 @@ pub(super) enum Failure {
 
 struct Session {
     store: Box<dyn OAuthStore>,
-    // Redis pins a registration at startup. Lambda follows new logins while warm.
-    reload_at: Option<Instant>,
+    reload_at: Instant,
     http: reqwest::Client,
     endpoint: Url,
     access: Option<CachedAccess>,
@@ -268,7 +170,7 @@ impl Session {
     fn new(store: impl OAuthStore + 'static, http: reqwest::Client, endpoint: Url) -> Self {
         Self {
             store: Box::new(store),
-            reload_at: None,
+            reload_at: Instant::now(),
             http,
             endpoint,
             access: None,
@@ -287,7 +189,7 @@ impl Session {
             .filter(|token| {
                 self.pending.is_none()
                     && !self.closed
-                    && self.reload_at.is_none_or(|deadline| now < deadline)
+                    && now < self.reload_at
                     && now < token.expires_at
                     && (now < token.refresh_at || now < self.retry_at)
             })
@@ -299,10 +201,7 @@ impl Session {
             return Err(Failure::Unavailable);
         }
         self.flush().await.map_err(|_| Failure::Storage)?;
-        if self
-            .reload_at
-            .is_some_and(|deadline| Instant::now() >= deadline)
-        {
+        if Instant::now() >= self.reload_at {
             self.blocked = None;
             self.access = None;
         }
@@ -327,10 +226,8 @@ impl Session {
                     Ok(grant) => grant,
                     Err(_) => return self.defer(Failure::Storage, RETRY_DELAY),
                 };
-                if let Some(deadline) = &mut self.reload_at {
-                    *deadline = Instant::now() + RECHECK;
-                    self.access = None;
-                }
+                self.reload_at = Instant::now() + RECHECK;
+                self.access = None;
                 match grant {
                     Grant::Manual(token) => {
                         let access = CachedAccess::manual(&token).map_err(|_| Failure::Storage)?;
@@ -353,14 +250,12 @@ impl Session {
             };
             match self.store.claim(&attempt).await {
                 Ok(Claim::Acquired(token)) => return self.refresh(attempt, &token).await,
-                Ok(Claim::Changed) if self.reload_at.is_some() && !raced => {
+                Ok(Claim::Changed) if !raced => {
                     self.access = None;
                     raced = true;
                 }
                 Ok(Claim::Busy | Claim::Changed) => {
-                    if self.reload_at.is_some() {
-                        self.access = None;
-                    }
+                    self.access = None;
                     return self.defer(Failure::RefreshInProgress, CONTENTION_DELAY);
                 }
                 Ok(Claim::NoToken) => return self.block(Failure::Reauthorize),
@@ -381,9 +276,7 @@ impl Session {
         let started = Instant::now();
         // A successful conditional claim confirms the current revision even
         // when a lost reply was retried after the previous cache deadline.
-        if let Some(deadline) = &mut self.reload_at {
-            *deadline = started + RECHECK;
-        }
+        self.reload_at = started + RECHECK;
         let issued_at = unix_time();
         let (update, result) = match self.exchange(&attempt.client_id, refresh_token).await {
             Ok(response) => {
@@ -512,9 +405,7 @@ impl Session {
             if !committed {
                 self.access = None;
                 self.blocked = Some(Failure::RefreshUncertain);
-                if let Some(deadline) = &mut self.reload_at {
-                    *deadline = Instant::now();
-                }
+                self.reload_at = Instant::now();
                 bail!("OAuth refresh ownership changed");
             }
         }

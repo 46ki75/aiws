@@ -117,10 +117,6 @@ fi
 cargo test --locked --workspace --doc
 '''
 
-[tasks."rust:test:redis"]
-description = "Test OAuth rotation and history against a disposable AIWS_SIWC_TEST_REDIS_URL"
-run = "cargo nextest run --locked -p aiws-siwc --lib --run-ignored only"
-
 [tasks."rust:ci"]
 depends = ["rust:fmt-check", "rust:lint", "rust:test"]
 

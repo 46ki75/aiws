@@ -22,12 +22,7 @@ uuid.workspace = true
 async-stream = "0.3"
 eventsource-stream = "0.2"
 futures-util.workspace = true
-redis = { version = "1", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots"] }
-sha2.workspace = true
-subtle = "2"
-tokio = { workspace = true, features = ["signal"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
-tracing-subscriber.workspace = true
 zstd = { version = "0.14", default-features = false }
 
 [target.'cfg(unix)'.dev-dependencies]
