@@ -37,7 +37,7 @@ run = 'python -B scripts/deploy_bootstrap.py "${usage_profile?}" "${usage_github
 run = [{ task = "siwc:login", args = ["dev"] }]
 
 [tasks."siwc:login"]
-description = "Sign in with ChatGPT and overwrite the selected SIWC access token in SSM"
+description = "Sign in with ChatGPT and replace the selected SIWC upstream session"
 usage = 'arg "<environment>" { choices "dev" "stg" "prod" }'
 raw = true
 run = 'python -B scripts/login_siwc.py "${usage_environment?}"'

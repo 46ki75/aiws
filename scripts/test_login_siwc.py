@@ -1,12 +1,66 @@
 import io
 import json
 import os
+import shutil
 import subprocess
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
 from unittest.mock import patch
 
-from login_siwc import login
+from login_siwc import AWS, login, register
+
+
+@unittest.skipUnless(shutil.which("aws"), "requires AWS CLI v2")
+class LoginCliTest(unittest.TestCase):
+    def test_cli_transmits_the_conditional_write_from_a_pipe(self):
+        # CLI input file handling differs between --item and --cli-input-json.
+        requests = []
+
+        class DynamoDB(BaseHTTPRequestHandler):
+            def do_POST(self):
+                requests.append(
+                    json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                )
+                self.send_response_only(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        env = {
+            "PATH": os.environ["PATH"],
+            "AWS_CONFIG_FILE": os.devnull,
+            "AWS_SHARED_CREDENTIALS_FILE": os.devnull,
+            "AWS_EC2_METADATA_DISABLED": "true",
+            "AWS_MAX_ATTEMPTS": "1",
+        }
+        with HTTPServer(("127.0.0.1", 0), DynamoDB) as server:
+            server.timeout = 5
+            Thread(target=server.handle_request, daemon=True).start()
+            endpoint = f"http://127.0.0.1:{server.server_port}"
+            self.enterContext(patch.dict(os.environ, env, clear=True))
+            self.enterContext(
+                patch(
+                    "login_siwc.AWS",
+                    [*AWS, "--no-sign-request", "--endpoint-url", endpoint],
+                )
+            )
+            with redirect_stdout(io.StringIO()):
+                register(
+                    "test-table",
+                    "previous",
+                    {
+                        "client_id": "test_client",
+                        "refresh_token": "synthetic-refresh",
+                        "token_type": "Bearer",
+                        "expires_in": 600,
+                    },
+                    "synthetic-access",
+                )
+        (request,) = requests
+        self.assertEqual(request["ConditionExpression"], "revision = :prior")
+        self.assertEqual(request["Item"]["access_token"], {"S": "synthetic-access"})
+        self.assertEqual(request["Item"]["refresh_token"], {"S": "synthetic-refresh"})
 
 
 class LoginTest(unittest.TestCase):
@@ -24,19 +78,61 @@ class LoginTest(unittest.TestCase):
         self.write.return_value.returncode = 0
         self.credentials = {
             "scope": "openid chatgpt.tokens.use.direct offline_access",
+            "client_id": "oaiapp_test",
             "access_token": "synthetic-access",
+            "token_type": "Bearer",
+            "expires_in": 3600,
             "refresh_token": "synthetic-refresh",
             "id_token": "synthetic-id",
         }
-        self.read.side_effect = [
+        self.legacy = [
             b"741297776677\n",
+            b'["green"]',
+            b'{"prefix":"aiws-dev-siwc","table":null}',
+        ]
+        self.rotating = [
+            b"741297776677",
+            b'["green"]',
+            b'{"table":"aiws-dev-oauth"}',
+            b'{"revision":null}',
+        ]
+        self.read.side_effect = [*self.legacy, json.dumps(self.credentials).encode()]
+
+    def test_rotating_login_is_a_single_conditional_write_without_secret_arguments(
+        self,
+    ):
+        self.read.side_effect = [
+            b"741297776677",
+            b'["green"]',
+            b'{"table":"aiws-dev-oauth"}',
+            b'{"revision":"prior"}',
             json.dumps(self.credentials).encode(),
         ]
+        login()
+        self.write.assert_called_once()
+        args = self.write.call_args.args[0]
+        self.assertIn("put-item", args)
+        self.assertIn("file:///dev/stdin", args)
+        self.assertEqual(args[args.index("--item") + 1], "file:///dev/stdin")
+        self.assertEqual(args[args.index("--table-name") + 1], "aiws-dev-oauth")
+        self.assertEqual(
+            args[args.index("--condition-expression") + 1], "revision = :prior"
+        )
+        values = json.loads(args[args.index("--expression-attribute-values") + 1])
+        self.assertEqual(values[":prior"], {"S": "prior"})
+        item = json.loads(self.write.call_args.kwargs["input"])
+        self.assertEqual(item["id"], {"S": "active"})
+        self.assertNotEqual(item["revision"]["S"], "prior")
+        for field in ("access_token", "client_id", "refresh_token"):
+            self.assertEqual(item[field], {"S": self.credentials[field]})
+        self.assertNotIn("id_token", item)
+        self.assertNotIn("synthetic-", str(args) + self.output.getvalue())
 
-    def test_writes_only_the_access_token_via_stdin(self):
+    def test_legacy_alias_writes_only_the_access_token_via_stdin(self):
         login()
         self.assertIn("get-caller-identity", self.read.call_args_list[0].args[0])
-        self.assertIn("login", self.read.call_args_list[1].args[0])
+        self.assertIn("green", self.read.call_args_list[2].args[0])
+        self.assertIn("login", self.read.call_args_list[3].args[0])
         self.write.assert_called_once()
         args = self.write.call_args.args[0]
         self.assertIn("put-parameter", args)
@@ -60,7 +156,13 @@ class LoginTest(unittest.TestCase):
                     login(target)
                 self.write.assert_not_called()
 
-                self.read.side_effect = [account, json.dumps(self.credentials).encode()]
+                config = {"prefix": f"aiws-{target}-siwc", "table": None}
+                self.read.side_effect = [
+                    account,
+                    b"[]",
+                    json.dumps(config).encode(),
+                    json.dumps(self.credentials).encode(),
+                ]
                 login(target)
                 self.write.assert_called_once()
                 args = self.write.call_args.args[0]
@@ -84,7 +186,7 @@ class LoginTest(unittest.TestCase):
 
     def test_failed_sign_in_never_overwrites_the_parameter(self):
         self.read.side_effect = [
-            b"741297776677",
+            *self.legacy,
             subprocess.CalledProcessError(1, "cargo"),
         ]
         with self.assertRaises(subprocess.CalledProcessError):
@@ -101,12 +203,73 @@ class LoginTest(unittest.TestCase):
             *(json.dumps(self.credentials | {"access_token": v}) for v in invalid),
         ]:
             with self.subTest(raw=raw), self.assertRaises(SystemExit) as error:
-                self.read.side_effect = [b"741297776677", raw]
+                self.read.side_effect = [*self.legacy, raw]
                 login()
             self.assertNotIn(
                 "synthetic-", str(error.exception) + self.output.getvalue()
             )
         self.write.assert_not_called()
+
+    def test_new_install_uses_latest_and_only_seeds_a_missing_grant(self):
+        self.read.side_effect = [
+            self.rotating[0],
+            b"[]",
+            *self.rotating[2:],
+            json.dumps(self.credentials).encode(),
+        ]
+        login()
+        self.assertIn("$LATEST", self.read.call_args_list[2].args[0])
+        read = self.read.call_args_list[3].args[0]
+        self.assertIn("--consistent-read", read)
+        self.assertEqual(read[read.index("--projection-expression") + 1], "revision")
+        args = self.write.call_args.args[0]
+        self.assertEqual(
+            args[args.index("--condition-expression") + 1], "attribute_not_exists(id)"
+        )
+        item = json.loads(self.write.call_args.kwargs["input"])
+        self.assertEqual(
+            int(item["expires_at"]["N"]) - int(item["refresh_at"]["N"]), 60
+        )
+
+    def test_wrong_destination_stops_before_browser_login(self):
+        self.read.side_effect = [*self.rotating[:2], b'{"table":"aiws-prod-oauth"}']
+        with self.assertRaisesRegex(SystemExit, "destination"):
+            login()
+        self.assertEqual(self.read.call_count, 3)
+        self.write.assert_not_called()
+
+    def test_invalid_rotating_credentials_never_overwrite_a_grant(self):
+        for change in [
+            {"client_id": "dynamic_agent_client"},
+            {"client_id": "bad id"},
+            {"refresh_token": ""},
+            {"refresh_token": None},
+            {"token_type": "MAC"},
+            {"expires_in": True},
+            {"expires_in": 0},
+            {"expires_in": None},
+            {"expires_in": "3600"},
+        ]:
+            with self.subTest(field=next(iter(change))):
+                self.read.side_effect = [
+                    *self.rotating,
+                    json.dumps(self.credentials | change).encode(),
+                ]
+                with self.assertRaises(SystemExit) as error:
+                    login()
+                self.assertNotIn(
+                    "synthetic-", str(error.exception) + self.output.getvalue()
+                )
+                self.write.assert_not_called()
+
+    def test_rejected_conditional_write_does_not_fall_back_to_ssm_or_leak_tokens(self):
+        self.read.side_effect = [*self.rotating, json.dumps(self.credentials).encode()]
+        self.write.return_value.returncode = 1
+        self.write.return_value.stderr = b"synthetic-refresh"
+        with self.assertRaisesRegex(SystemExit, "concurrent rotation") as error:
+            login()
+        self.write.assert_called_once()
+        self.assertNotIn("synthetic-", str(error.exception) + self.output.getvalue())
 
     def test_failed_ssm_write_is_not_reported_as_success(self):
         self.write.return_value.returncode = 1
