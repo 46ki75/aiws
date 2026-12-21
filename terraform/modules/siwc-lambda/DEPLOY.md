@@ -94,8 +94,8 @@ plan access. The task writes only the access token to `aiws-<environment>-siwc-a
 as a `SecureString` in `ap-northeast-1` using the default `aws/ssm` key. It
 replaces the previous value without changing gateway keys or Lambda versions.
 
-Repeat the task when the access token expires. There is no automatic refresh or
-conversation history yet. Lambda loads the token at cold start; warm instances
+Repeat the task when the access token expires. There is no automatic refresh.
+Lambda loads the token at cold start; warm instances
 keep their previous value. Rolling back a release does not roll back secrets.
 
 ## Client authentication
@@ -263,6 +263,45 @@ JWT profile name:
 pi --list-models aiws-dev-siwc
 pi --model aiws-dev-siwc/gpt-6.3-astra
 ```
+
+### Message threads
+
+The Pi examples send the full conversation by default. To opt into server-side
+history on `/v1/messages`, roll out one environment at a time, starting with dev:
+
+1. [Update bootstrap](../../../bootstrap/DEPLOY.md#deploy-bootstrap) once, preserving
+   the GitHub OIDC mode. This extends the permissions boundary only for the SIWC
+   execution role.
+2. Apply Terraform to grant access and set `AIWS_SIWC_HISTORY_TABLE` and
+   `AIWS_SIWC_HISTORY_BUCKET` on `$LATEST`. This does not change the live aliases.
+3. [Release SIWC](#deploy-or-roll-back) to publish the configuration and code together.
+4. Set `compat.supportsMessageThreads` to `true` on the matching Pi provider.
+   Verify two turns in one session before advancing to the next environment.
+   Check that the DynamoDB row advances to a new `head_id` and records the
+   previous one as `parent_id`. A reply alone is not proof: Pi can retry with
+   the full transcript.
+
+Only requests with the `message-threads-2026-08-12` beta and a `thread` field use
+history. After a successful turn, Lambda stores the compressed conversation
+(including system instructions, messages, images and tool data) in the private
+[history bucket](../proxy-storage/history-bucket.tf). Each snapshot is limited to
+8 MiB before and after compression. The bucket's one-day lifecycle rule also
+covers superseded and abandoned snapshots; deletion is asynchronous.
+
+[DynamoDB](../proxy-storage/main.tf) tracks the current single-use cursor. It
+expires one hour after the last successful commit, independently of TTL cleanup.
+Lambda reconstructs the full input for OpenAI; only the client upload shrinks.
+A failed snapshot write does not discard a successful inference. Pi can replay
+its transcript if a cursor is missing. With neither storage setting (older
+configurations), Lambda returns `thread_unsupported_request` and Pi retries
+statelessly. Configuring only one setting is a startup error.
+
+Use a separate API key per client. For JWTs, the role `sub` is shared, so Lambda
+uses the [Identity Center store and user IDs](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_outbound_token_claims.html)
+when API Gateway supplies both. Otherwise history is scoped to the token's `jti`:
+a fresh token requires replay, so leave threads off when minting a new token per
+request without a stable identity. If neither identity is available, only stateless
+requests are supported.
 
 ## Deploy or roll back
 
