@@ -310,6 +310,8 @@ run "bootstrap" {
     permissions_boundary_arn       = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary"
     reserved_concurrent_executions = 20
     github_releases                = true
+    history_table                  = { name = "aiws-dev-history", arn = "arn:aws:dynamodb:ap-northeast-1:741297776677:table/aiws-dev-history" }
+    history_bucket                 = { name = "aiws-dev-history-741297776677", arn = "arn:aws:s3:::aiws-dev-history-741297776677" }
   }
 
   assert {
@@ -341,14 +343,37 @@ run "bootstrap" {
 
   assert {
     condition = (
-      aws_lambda_function.siwc.environment[0].variables == tomap({ AIWS_SIWC_PARAMETER_PREFIX = "aiws-dev-siwc" }) &&
+      aws_lambda_function.siwc.environment[0].variables == tomap({
+        AIWS_SIWC_PARAMETER_PREFIX = "aiws-dev-siwc"
+        AIWS_SIWC_HISTORY_TABLE    = "aiws-dev-history"
+        AIWS_SIWC_HISTORY_BUCKET   = "aiws-dev-history-741297776677"
+      }) &&
       jsondecode(aws_iam_role_policy.parameters.policy).Statement == [{
         Effect   = "Allow"
         Action   = "ssm:GetParameters"
         Resource = "arn:aws:ssm:ap-northeast-1:741297776677:parameter/aiws-dev-siwc-access-token"
       }]
     )
-    error_message = "Pass only the parameter prefix and scope SSM reads to the upstream dev access token."
+    error_message = "Pass only storage names and the parameter prefix. Scope SSM reads to the upstream dev access token."
+  }
+
+  assert {
+    condition = (
+      aws_iam_role_policy.history.role == aws_iam_role.execution.name &&
+      jsondecode(aws_iam_role_policy.history.policy).Statement == [
+        {
+          Effect   = "Allow"
+          Action   = "dynamodb:UpdateItem"
+          Resource = "arn:aws:dynamodb:ap-northeast-1:741297776677:table/aiws-dev-history"
+        },
+        {
+          Effect   = "Allow"
+          Action   = ["s3:GetObject", "s3:PutObject"]
+          Resource = "arn:aws:s3:::aiws-dev-history-741297776677/threads/*"
+        }
+      ]
+    )
+    error_message = "Only grant cursor updates and access to this environment's thread snapshots."
   }
 
   assert {
@@ -417,6 +442,8 @@ run "protected_release" {
     environment              = "prod"
     permissions_boundary_arn = "arn:aws:iam::722285836028:policy/aiws-prod-siwc-boundary"
     github_releases          = true
+    history_table            = { name = "aiws-prod-history", arn = "arn:aws:dynamodb:ap-northeast-1:722285836028:table/aiws-prod-history" }
+    history_bucket           = { name = "aiws-prod-history-722285836028", arn = "arn:aws:s3:::aiws-prod-history-722285836028" }
   }
 
   assert {
@@ -440,6 +467,8 @@ run "shared_concurrency" {
     environment              = "dev"
     permissions_boundary_arn = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary"
     github_releases          = false
+    history_table            = { name = "aiws-dev-history", arn = "arn:aws:dynamodb:ap-northeast-1:741297776677:table/aiws-dev-history" }
+    history_bucket           = { name = "aiws-dev-history-741297776677", arn = "arn:aws:s3:::aiws-dev-history-741297776677" }
   }
 
   assert {

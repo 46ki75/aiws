@@ -136,6 +136,30 @@ Resources:
                 aws:PrincipalArn: !Sub
                   - 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-siwc-execution'
                   - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
+          - Sid: UpdateThreadCursors
+            Effect: Allow
+            Action: dynamodb:UpdateItem
+            Resource: !Sub
+              - 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/aiws-${Environment}-history'
+              - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
+            Condition:
+              ArnEquals:
+                aws:PrincipalArn: !Sub
+                  - 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-siwc-execution'
+                  - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
+          - Sid: StoreThreadSnapshots
+            Effect: Allow
+            Action: [s3:GetObject, s3:PutObject]
+            Resource: !Sub
+              - 'arn:${AWS::Partition}:s3:::aiws-${Environment}-history-${AWS::AccountId}/threads/*'
+              - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
+            Condition:
+              StringEquals:
+                s3:ResourceAccount: !Ref 'AWS::AccountId'
+              ArnEquals:
+                aws:PrincipalArn: !Sub
+                  - 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-siwc-execution'
+                  - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
           - Sid: PublishAndPromote
             Effect: Allow
             Action:

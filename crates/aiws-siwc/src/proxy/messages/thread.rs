@@ -1,6 +1,6 @@
 //! Anthropic message threads: validate the prefix before appending new input.
 
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet, sync::Arc};
 
 use axum::{
     http::{HeaderMap, StatusCode},
@@ -67,7 +67,7 @@ pub(super) async fn abort(pending: Option<Pending>) {
 }
 
 pub(super) async fn prepare(
-    store: Option<&history::Store>,
+    store: Option<Arc<dyn history::ThreadStore>>,
     headers: &HeaderMap,
     body: &mut Map<String, Value>,
 ) -> Result<Option<Pending>, Response> {
@@ -108,7 +108,7 @@ pub(super) async fn prepare(
     }
     let (turn, snapshot) = match thread {
         Request::Create {} => (
-            store.create(),
+            history::Turn::create(store),
             Snapshot {
                 fixed,
                 tools: body.get("tools").cloned(),
@@ -132,9 +132,8 @@ pub(super) async fn prepare(
             }
             let previous = previous_message_id
                 .strip_prefix("msg_")
-                .ok_or_else(|| rejection(history::Error::Missing))?;
-            let (turn, snapshot) = store
-                .resume::<Snapshot>(previous)
+                .ok_or_else(|| rejection(history::ThreadError::Missing))?;
+            let (turn, snapshot) = history::Turn::resume::<Snapshot>(store, previous)
                 .await
                 .map_err(rejection)?;
             if snapshot.fixed != fixed {
@@ -159,19 +158,19 @@ pub(super) async fn prepare(
     Ok(Some(Pending { turn, snapshot }))
 }
 
-fn rejection(error: history::Error) -> Response {
+fn rejection(error: history::ThreadError) -> Response {
     let (status, code, message) = match error {
-        history::Error::Missing => (
+        history::ThreadError::Missing => (
             StatusCode::NOT_FOUND,
             "thread_not_found",
             "Cannot continue this thread",
         ),
-        history::Error::Advanced => (
+        history::ThreadError::Advanced => (
             StatusCode::BAD_REQUEST,
             "thread_already_continued",
             "This message was already continued",
         ),
-        history::Error::Busy => (
+        history::ThreadError::Busy => (
             StatusCode::BAD_REQUEST,
             "thread_continue_in_flight",
             "This message is being continued",

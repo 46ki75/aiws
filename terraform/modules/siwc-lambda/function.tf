@@ -29,6 +29,37 @@ resource "aws_iam_role_policy" "parameters" {
   })
 }
 
+variable "history_table" {
+  type     = object({ name = string, arn = string })
+  nullable = false
+}
+
+variable "history_bucket" {
+  type     = object({ name = string, arn = string })
+  nullable = false
+}
+
+resource "aws_iam_role_policy" "history" {
+  name = "${local.function_name}-history"
+  role = aws_iam_role.execution.name
+
+  policy = jsonencode({
+    Version = "2012-10-17"
+    Statement = [
+      {
+        Effect   = "Allow"
+        Action   = "dynamodb:UpdateItem"
+        Resource = var.history_table.arn
+      },
+      {
+        Effect   = "Allow"
+        Action   = ["s3:GetObject", "s3:PutObject"]
+        Resource = "${var.history_bucket.arn}/threads/*"
+      }
+    ]
+  })
+}
+
 resource "aws_lambda_function" "siwc" {
   function_name                  = local.function_name
   role                           = aws_iam_role.execution.arn
@@ -51,10 +82,12 @@ resource "aws_lambda_function" "siwc" {
   environment {
     variables = {
       AIWS_SIWC_PARAMETER_PREFIX = local.function_name
+      AIWS_SIWC_HISTORY_TABLE    = var.history_table.name
+      AIWS_SIWC_HISTORY_BUCKET   = var.history_bucket.name
     }
   }
 
-  depends_on = [aws_iam_role_policy.logs, aws_iam_role_policy.parameters]
+  depends_on = [aws_iam_role_policy.logs, aws_iam_role_policy.parameters, aws_iam_role_policy.history]
 
   lifecycle {
     # A configuration change must never upload the placeholder over released code.

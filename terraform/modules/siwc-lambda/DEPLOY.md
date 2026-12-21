@@ -94,8 +94,8 @@ plan access. The task writes only the access token to `aiws-<environment>-siwc-a
 as a `SecureString` in `ap-northeast-1` using the default `aws/ssm` key. It
 replaces the previous value without changing gateway keys or Lambda versions.
 
-Repeat the task when the access token expires. There is no automatic refresh or
-conversation history yet. Lambda loads the token at cold start; warm instances
+Repeat the task when the access token expires. There is no automatic refresh.
+Lambda loads the token at cold start; warm instances
 keep their previous value. Rolling back a release does not roll back secrets.
 
 ## Client authentication
@@ -138,9 +138,9 @@ AWS provider 6.75.0 can display the key when removing its usage plan association
 ```sh
 environment=stg  # dev, stg, or prod
 api=$(terraform -chdir="terraform/environments/$environment" output -json proxy_api)
-AIWS_GATEWAY_KEY=$(aws apigateway get-api-key --region ap-northeast-1 \
+AIWS_API_KEY=$(aws apigateway get-api-key --region ap-northeast-1 \
   --api-key "$(jq -er .api_key_ids.pi <<<"$api")" --include-value --query value --output text)
-export AIWS_GATEWAY_KEY
+export AIWS_API_KEY
 ```
 
 Use a separate key per client. To rotate one, add a new client name, apply,
@@ -207,7 +207,7 @@ test with a JSON array to reach request validation without starting inference:
 ```sh
 url=$(terraform -chdir="$root" output -json proxy_api | jq -er .invoke_url)
 curl -i --json '[]' "$url/siwc/api-key/v1/responses"
-printf 'X-API-Key: %s\n' "$AIWS_GATEWAY_KEY" | curl -i -H @- --json '[]' "$url/siwc/api-key/v1/responses"
+printf 'X-API-Key: %s\n' "$AIWS_API_KEY" | curl -i -H @- --json '[]' "$url/siwc/api-key/v1/responses"
 curl -i --json '[]' "$url/siwc/jwt/v1/responses"
 curl -i -H 'Authorization: Bearer invalid' --json '[]' "$url/siwc/jwt/v1/responses"
 printf 'Authorization: Bearer %s\n' "$jwt" | curl -i -H @- --json '[]' "$url/siwc/jwt/v1/responses"
@@ -225,13 +225,27 @@ the GitHub workflow rejects them.
 
 ## Configure Pi
 
-The [example models.json](../../../examples/pi/models.json) uses dev's `/siwc/jwt`.
-For staging or production, change both the base URL and JWT audience to use
-the [matching domain](../../../bootstrap/DEPLOY.md) and select that account's JWT profile.
-[Request a fresh JWT](../account-baseline/DEPLOY.md#request-a-proxy-jwt), then
-run from the repository root with the raw token, not a usage-plan key. Select
-the provider explicitly: with `AWS_PROFILE` set, Pi can otherwise choose Amazon
-Bedrock instead of the proxy.
+The [example models.json](../../../examples/pi/models.json) includes two dev providers.
+Run from the repository root and select the provider explicitly so Pi doesn't
+choose Amazon Bedrock when `AWS_PROFILE` is set. For staging or production,
+change the selected provider's `baseUrl` to the [matching domain](../../../bootstrap/DEPLOY.md),
+keep its path, and use credentials from that account.
+
+### API key
+
+[Export the Pi gateway key](#client-keys-and-usage) as `AIWS_API_KEY` (use
+`environment=dev` for the example). Pi sends it as `X-API-Key` to
+`/siwc/api-key/v1/messages` without a Bearer header.
+
+```sh
+PI_CODING_AGENT_DIR=examples/pi \
+  pi --model aiws-dev-siwc-api-key/gpt-6.3-astra -p Hi
+```
+
+### JWT
+
+[Request a fresh JWT](../account-baseline/DEPLOY.md#request-a-proxy-jwt) with
+the proxy origin as its audience. Pass the raw token without the `Bearer` prefix:
 
 ```sh
 AIWS_GATEWAY_KEY="$jwt" PI_CODING_AGENT_DIR=examples/pi \
@@ -239,11 +253,8 @@ AIWS_GATEWAY_KEY="$jwt" PI_CODING_AGENT_DIR=examples/pi \
 unset jwt
 ```
 
-Pi's Anthropic Messages client appends `/v1/messages` and sends `apiKey` as
-`X-API-Key`. The example uses a placeholder there and sends the JWT only as
-`Authorization: Bearer …`. For API-key access instead, change the prefix to
-`/siwc/api-key`, remove `headers`, set `apiKey` to `$AIWS_GATEWAY_KEY`, and
-[export the gateway key](#client-keys-and-usage).
+The JWT provider sends `Authorization: Bearer …` to `/siwc/jwt/v1/messages`.
+It sets `apiKey` to `unused` so Pi never sends the JWT as `X-API-Key`.
 
 For longer sessions, merge the `aiws-dev-siwc` provider into `~/.pi/agent/models.json`.
 To get a fresh JWT per request, replace the following fields and use your
@@ -263,6 +274,45 @@ JWT profile name:
 pi --list-models aiws-dev-siwc
 pi --model aiws-dev-siwc/gpt-6.3-astra
 ```
+
+### Message threads
+
+The Pi examples send the full conversation by default. To opt into server-side
+history on `/v1/messages`, roll out one environment at a time, starting with dev:
+
+1. [Update bootstrap](../../../bootstrap/DEPLOY.md#deploy-bootstrap) once, preserving
+   the GitHub OIDC mode. This extends the permissions boundary only for the SIWC
+   execution role.
+2. Apply Terraform to grant access and set `AIWS_SIWC_HISTORY_TABLE` and
+   `AIWS_SIWC_HISTORY_BUCKET` on `$LATEST`. This does not change the live aliases.
+3. [Release SIWC](#deploy-or-roll-back) to publish the configuration and code together.
+4. Set `compat.supportsMessageThreads` to `true` on the matching Pi provider.
+   Verify two turns in one session before advancing to the next environment.
+   Check that the DynamoDB row advances to a new `head_id` and records the
+   previous one as `parent_id`. A reply alone is not proof: Pi can retry with
+   the full transcript.
+
+Only requests with the `message-threads-2026-08-12` beta and a `thread` field use
+history. After a successful turn, Lambda stores the compressed conversation
+(including system instructions, messages, images and tool data) in the private
+[history bucket](../proxy-storage/history-bucket.tf). Each snapshot is limited to
+8 MiB before and after compression. The bucket's one-day lifecycle rule also
+covers superseded and abandoned snapshots; deletion is asynchronous.
+
+[DynamoDB](../proxy-storage/main.tf) tracks the current single-use cursor. It
+expires one hour after the last successful commit, independently of TTL cleanup.
+Lambda reconstructs the full input for OpenAI; only the client upload shrinks.
+A failed snapshot write does not discard a successful inference. Pi can replay
+its transcript if a cursor is missing. With neither storage setting (older
+configurations), Lambda returns `thread_unsupported_request` and Pi retries
+statelessly. Configuring only one setting is a startup error.
+
+Use a separate API key per client. For JWTs, the role `sub` is shared, so Lambda
+uses the [Identity Center store and user IDs](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_outbound_token_claims.html)
+when API Gateway supplies both. Otherwise history is scoped to the token's `jti`:
+a fresh token requires replay, so leave threads off when minting a new token per
+request without a stable identity. If neither identity is available, only stateless
+requests are supported.
 
 ## Deploy or roll back
 

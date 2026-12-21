@@ -1,11 +1,30 @@
-use std::env;
+use std::{env, sync::Arc};
 
+use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
 use super::{
     super::{ProxyKey, tests::PROXY_SECRET},
+    ThreadError as Error,
+    turn::{decode, encode},
     *,
 };
+
+const MAX_BYTES: usize = ThreadCursor::MAX_BYTES;
+const TTL_SECONDS: u64 = ThreadCursor::TTL_SECONDS;
+
+impl Store {
+    fn create(&self) -> Turn {
+        Turn::create(Arc::new(self.clone()))
+    }
+
+    async fn resume<T: DeserializeOwned + Send + 'static>(
+        &self,
+        previous: &str,
+    ) -> Result<(Turn, T), Error> {
+        Turn::resume(Arc::new(self.clone()), previous).await
+    }
+}
 
 fn configured(entries: &[(&str, &str)]) -> Result<Option<Store>> {
     let settings = entries
@@ -100,7 +119,11 @@ async fn expiry_reclaims_space_without_resurrecting_a_claim() -> Result<()> {
     let first = save(&store, "one").await;
     let second = save(&store, "two").await;
     let (stale, _) = store.resume::<String>(&first).await.expect("first");
-    let expired: bool = query(&store.client, redis::cmd("EXPIRE").arg(&stale.key).arg(0)).await?;
+    let expired: bool = query(
+        &store.client,
+        redis::cmd("EXPIRE").arg(store.key(&stale.cursor)).arg(0),
+    )
+    .await?;
     assert!(expired);
     let third = save(&store, "tri").await;
     let rejected = stale.id().to_owned();
@@ -307,7 +330,7 @@ async fn claims_are_scoped_atomic_and_expire_with_the_snapshot() -> Result<()> {
         &ClientAuth::ApiKey(ProxyKey::new(Some(format!("{PROXY_SECRET}-other")))?),
     )?;
     let turn = store.create();
-    let key = turn.key.clone();
+    let key = store.key(&turn.cursor);
     let first = turn.id().to_owned();
     let snapshot = json!({"input":["first"]});
     turn.commit(snapshot.clone()).await;

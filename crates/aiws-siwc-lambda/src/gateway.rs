@@ -1,4 +1,4 @@
-use std::{convert::Infallible, net::IpAddr};
+use std::{convert::Infallible, net::IpAddr, sync::Arc};
 
 use axum::{
     Router,
@@ -6,11 +6,45 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use lambda_http::{Request, RequestExt, request::RequestContext, tower::ServiceExt};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+
+use crate::history::History;
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
-pub(super) async fn handle(router: Router, mut request: Request) -> Result<Response, Infallible> {
+fn principal(parts: &[&str]) -> String {
+    let mut hash = Sha256::new();
+    for part in parts {
+        hash.update((part.len() as u64).to_be_bytes());
+        hash.update(part.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+fn jwt_principal(claims: &Value) -> Option<String> {
+    fn value(field: &Value) -> Option<&str> {
+        field.as_str().filter(|s| !matches!(s.trim(), "" | "-"))
+    }
+    let subject = value(&claims["sub"])?;
+    let sts = &claims["https://sts.amazonaws.com/"];
+    // STS sub is the shared IAM role, not the human. Only a trusted Identity
+    // Center identity can continue across tokens; never use request tags.
+    if let (Some(store), Some(user)) = (
+        value(&sts["identity_store_arn"]),
+        value(&sts["identity_store_user_id"]),
+    ) {
+        return Some(principal(&["jwt-user", subject, store, user]));
+    }
+    Some(principal(&["jwt-token", subject, value(&claims["jti"])?]))
+}
+
+pub(super) async fn handle(
+    router: Router,
+    mut request: Request,
+    history: Option<Arc<History>>,
+) -> Result<Response, Infallible> {
     // Neither raw client credentials nor the REST context belong in the proxy.
     request.headers_mut().remove("x-api-key");
     request.headers_mut().remove(header::AUTHORIZATION);
@@ -38,13 +72,10 @@ pub(super) async fn handle(router: Router, mut request: Request) -> Result<Respo
     };
     // REST API authorizer claims are under authorizer.claims, not HTTP API's jwt.claims.
     // API Gateway enforces the exact role ARN before forwarding a JWT request.
+    let claims = context.authorizer.fields.get("claims");
     let identity = match scheme {
         "api-key" => context.identity.api_key_id.as_deref(),
-        "jwt" => context
-            .authorizer
-            .fields
-            .get("claims")
-            .and_then(|claims| claims["sub"].as_str()),
+        "jwt" => claims.and_then(|claims| claims["sub"].as_str()),
         _ => return Ok(StatusCode::NOT_FOUND.into_response()),
     };
     let mut uri = format!("/{path}");
@@ -55,14 +86,24 @@ pub(super) async fn handle(router: Router, mut request: Request) -> Result<Respo
     let Ok(uri) = uri.parse() else {
         return Ok(StatusCode::BAD_REQUEST.into_response());
     };
-    *request.uri_mut() = uri;
-
-    if let Some(id) = identity.map(str::trim)
-        && !matches!(id, "" | "-")
-    {
+    if let Some(id) = identity.filter(|id| !matches!(id.trim(), "" | "-")) {
+        let store = history
+            .filter(|_| path == "v1/messages")
+            .and_then(|history| {
+                let scope = if scheme == "api-key" {
+                    principal(&["api-key", id])
+                } else {
+                    jwt_principal(claims?)?
+                };
+                Some(history.scoped(scope))
+            });
+        if let Some(store) = store {
+            request.extensions_mut().insert(store);
+        }
         request
             .extensions_mut()
             .insert(aiws_siwc::GatewayAuthorized);
     }
+    *request.uri_mut() = uri;
     router.oneshot(request).await
 }

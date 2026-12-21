@@ -23,7 +23,7 @@ async-stream = "0.3"
 eventsource-stream = "0.2"
 futures-util.workspace = true
 redis = { version = "1", default-features = false, features = ["tokio-rustls-comp", "tls-rustls-webpki-roots"] }
-sha2 = "0.10"
+sha2.workspace = true
 subtle = "2"
 tokio = { workspace = true, features = ["signal"] }
 tracing = { version = "0.1", default-features = false, features = ["std"] }

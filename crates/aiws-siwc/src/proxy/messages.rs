@@ -35,6 +35,7 @@ pub(super) fn router() -> Router<Arc<Proxy>> {
 async fn messages(
     State(proxy): State<Arc<Proxy>>,
     invocation: Invocation,
+    history: Option<axum::Extension<Arc<dyn super::history::ThreadStore>>>,
     headers: HeaderMap,
     body: Result<Json<Map<String, Value>>, JsonRejection>,
 ) -> Response {
@@ -48,7 +49,8 @@ async fn messages(
             return error(status, &rejection.body_text());
         }
     };
-    let mut pending = match thread::prepare(proxy.history.as_ref(), &headers, &mut body).await {
+    let mut pending = match thread::prepare(history.map(|store| store.0), &headers, &mut body).await
+    {
         Ok(pending) => pending,
         Err(response) => return response,
     };

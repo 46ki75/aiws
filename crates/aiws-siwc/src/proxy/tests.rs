@@ -45,7 +45,6 @@ impl MockProxy {
             upstream,
             http: client.clone(),
             authorization: Authorization::from_access_token("test-token")?,
-            history,
         };
         Ok(Self {
             client,
@@ -53,8 +52,8 @@ impl MockProxy {
             tasks: [
                 tokio::spawn(async move { axum::serve(upstream_listener, upstream_app).await }),
                 tokio::spawn(async move {
-                    let service =
-                        router(proxy, auth).into_make_service_with_connect_info::<SocketAddr>();
+                    let service = router(proxy, auth, history)
+                        .into_make_service_with_connect_info::<SocketAddr>();
                     axum::serve(listener, service).await
                 }),
             ],

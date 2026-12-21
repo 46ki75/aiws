@@ -1,14 +1,18 @@
-use std::env;
+use std::{env, sync::Arc};
 
 use aiws_siwc::InferenceProxy;
 use anyhow::{Context, Result};
 use aws_sdk_ssm::types::{Parameter, ParameterType};
 use aws_smithy_http_client::{Builder, tls};
 
-pub(super) async fn load_proxy() -> Result<InferenceProxy> {
+use crate::history::History;
+
+pub(super) async fn load_proxy() -> Result<(InferenceProxy, Option<Arc<History>>)> {
     let prefix = match env::var("AIWS_SIWC_PARAMETER_PREFIX") {
         Ok(prefix) => prefix,
-        Err(env::VarError::NotPresent) => return InferenceProxy::for_gateway(None).await,
+        Err(env::VarError::NotPresent) => {
+            return Ok((InferenceProxy::for_gateway(None).await?, None));
+        }
         Err(error) => return Err(error).context("Invalid AIWS_SIWC_PARAMETER_PREFIX"),
     };
     let http = Builder::new()
@@ -28,7 +32,8 @@ pub(super) async fn load_proxy() -> Result<InferenceProxy> {
         .send()
         .await
         .context("Cannot load the SIWC access token from Parameter Store")?;
-    InferenceProxy::for_gateway(Some(secret(response.parameters(), &access)?)).await
+    let proxy = InferenceProxy::for_gateway(Some(secret(response.parameters(), &access)?)).await?;
+    Ok((proxy, History::configured(&config)?))
 }
 
 // GetParameters can succeed with a missing name.
