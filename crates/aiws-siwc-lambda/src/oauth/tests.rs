@@ -73,13 +73,14 @@ async fn blue_requires_an_unclaimed_grant_without_blocking_green_cold_starts() -
     let busy = || Json(json!({"Item":{"claim_id":{"S":"pending"}}})).into_response();
     let mut aws = Aws::start(vec![
         busy(),
-        busy(),
-        Json(json!({"Item":{"client_id":{"S":"client"},"revision":{"S":"recovered"}}}))
+        Json(json!({"Item":{"client_id":{"S":"client"},"revision":{"S":"recovered"},"refresh_token":{"S":"replacement"}}}))
             .into_response(),
         StatusCode::FORBIDDEN.into_response(),
     ])
     .await?;
-    let proxy = Arc::new(aiws_siwc::InferenceProxy::for_gateway_store(aws.credentials()).await?);
+    let proxy = Arc::new(aiws_siwc::InferenceProxy::for_gateway_store(
+        aws.credentials(),
+    )?);
     for (alias, status) in [
         ("green", StatusCode::UNAUTHORIZED),
         ("blue", StatusCode::SERVICE_UNAVAILABLE),
@@ -94,10 +95,74 @@ async fn blue_requires_an_unclaimed_grant_without_blocking_green_cold_starts() -
         let response = StreamAdapter::from(service).oneshot(event).await?;
         assert_eq!(response.metadata_prelude.status_code, status);
     }
-    for _ in 0..4 {
+    for _ in 0..3 {
         aws.request("DynamoDB_20120810.GetItem")?;
     }
     assert!(aws.calls.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_missing_or_malformed_refresh_token_fails_the_release_probe() -> Result<()> {
+    let item = json!({"client_id":{"S":"client"},"revision":{"S":"revision"}});
+    let mut aws = Aws::start(
+        [
+            None,
+            Some(json!({"S":""})),
+            Some(json!({"S":"bad token"})),
+            Some(json!({"N":"1"})),
+        ]
+        .into_iter()
+        .map(|token| {
+            let mut row = item.clone();
+            if let Some(token) = token {
+                row["refresh_token"] = token;
+            }
+            Json(json!({"Item":row})).into_response()
+        })
+        .collect(),
+    )
+    .await?;
+    let proxy = aiws_siwc::InferenceProxy::for_gateway_store(aws.credentials())?;
+    for _ in 0..4 {
+        assert!(!proxy.credentials_ready().await);
+        let read = aws.request("DynamoDB_20120810.GetItem")?;
+        assert!(
+            read["ProjectionExpression"]
+                .as_str()
+                .expect("projection")
+                .contains("refresh_token")
+        );
+    }
+    assert!(aws.calls.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_unusable_claim_is_retired_not_retried_as_contention() -> Result<()> {
+    let attempt = Attempt::new("client".into(), "revision".into())?;
+    let mut aws = Aws::start(vec![
+        Json(json!({"Attributes":{"claim_id":{"S":attempt.owner.to_string()}}})).into_response(),
+        ok(),
+    ])
+    .await?;
+    let store = aws.credentials();
+    assert!(matches!(store.claim(&attempt).await?, Claim::NoToken));
+    let claim = aws.oauth_update(attempt.owner)?;
+    assert!(
+        !claim["ConditionExpression"]
+            .as_str()
+            .expect("condition")
+            .contains("attribute_exists(refresh_token)")
+    );
+    let retire = aws.oauth_update(attempt.owner)?;
+    assert_eq!(retire["ConditionExpression"], "claim_id = :owner");
+    assert!(
+        retire["UpdateExpression"]
+            .as_str()
+            .expect("expression")
+            .contains("revoked = :yes")
+    );
     Ok(())
 }
 
@@ -125,7 +190,7 @@ async fn claims_pin_the_observed_registration_and_revision() -> Result<()> {
     );
     assert_eq!(
         request["ConditionExpression"],
-        "revision = :version AND client_id = :client AND attribute_exists(refresh_token) AND attribute_not_exists(revoked) AND (attribute_not_exists(claim_id) OR claim_id = :owner)"
+        "revision = :version AND client_id = :client AND attribute_not_exists(revoked) AND (attribute_not_exists(claim_id) OR claim_id = :owner)"
     );
     assert!(aws.calls.is_empty());
     Ok(())

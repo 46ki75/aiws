@@ -42,7 +42,6 @@ pub(super) async fn load_proxy() -> Result<(InferenceProxy, Option<Arc<History>>
         }),
     };
     let proxy = InferenceProxy::for_gateway_store(store)
-        .await
         .context("Cannot initialize SIWC OAuth credentials")?;
     Ok((proxy, History::configured(&config)?))
 }

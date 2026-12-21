@@ -3,7 +3,7 @@
 
 use std::{collections::HashMap, time::Duration};
 
-use aiws_siwc::oauth::{Access, Attempt, Claim, Grant, OAuthStore, Update};
+use aiws_siwc::oauth::{Access, Attempt, Claim, Grant, OAuthStore, Update, valid_refresh_token};
 use anyhow::{Context, Result, bail, ensure};
 use aws_sdk_dynamodb::{
     Client,
@@ -38,6 +38,12 @@ fn string<'a>(item: &'a Item, key: &str) -> Result<&'a str> {
     }
 }
 
+fn refresh_token(item: &Item) -> Option<&str> {
+    string(item, "refresh_token")
+        .ok()
+        .filter(|token| valid_refresh_token(token))
+}
+
 fn grant(item: &Item) -> Result<Grant> {
     if item.contains_key("revoked") {
         return Ok(Grant::Revoked);
@@ -66,15 +72,31 @@ fn grant(item: &Item) -> Result<Grant> {
 }
 
 impl Credentials {
-    async fn read(&self) -> Result<Grant> {
+    async fn read(&self, probe: bool) -> Result<Grant> {
         if let Some((db, table)) = &self.table {
-            let result = db.get_item().table_name(table).key("id", S(ACTIVE.into()))
+            // Ordinary reads omit the rotating secret. Only the release probe
+            // validates it without claiming; it never returns it to the caller.
+            const FIELDS: &str =
+                "id, revision, client_id, access_token, refresh_at, expires_at, claim_id, revoked";
+            let projection = if probe {
+                format!("{FIELDS}, refresh_token")
+            } else {
+                FIELDS.to_owned()
+            };
+            let result = db
+                .get_item()
+                .table_name(table)
+                .key("id", S(ACTIVE.into()))
                 .consistent_read(true)
-                // Only return the rotating secret to the worker that wins a claim.
-                .projection_expression("id, revision, client_id, access_token, refresh_at, expires_at, claim_id, revoked")
-                .send().await?;
+                .projection_expression(projection)
+                .send()
+                .await?;
             if let Some(item) = result.item() {
-                return grant(item);
+                let grant = grant(item)?;
+                if probe && matches!(grant, Grant::Active(..)) {
+                    ensure!(refresh_token(item).is_some(), "Incomplete OAuth grant");
+                }
+                return Ok(grant);
             }
         }
         // Only a never-seeded table can use SSM. Access errors, malformed items,
@@ -103,7 +125,7 @@ impl Credentials {
     async fn acquire(&self, attempt: &Attempt) -> Result<Claim> {
         // A retry after a lost response is safe only for this owner and revision.
         let result = self.update(attempt.owner)?
-            .condition_expression("revision = :version AND client_id = :client AND attribute_exists(refresh_token) AND attribute_not_exists(revoked) AND (attribute_not_exists(claim_id) OR claim_id = :owner)")
+            .condition_expression("revision = :version AND client_id = :client AND attribute_not_exists(revoked) AND (attribute_not_exists(claim_id) OR claim_id = :owner)")
             .expression_attribute_values(":version", S(attempt.version.clone()))
             .expression_attribute_values(":client", S(attempt.client_id.clone()))
             .update_expression("SET claim_id = :owner")
@@ -116,7 +138,16 @@ impl Credentials {
                     string(item, "claim_id")? == attempt.owner.to_string(),
                     "OAuth ownership changed"
                 );
-                Ok(Claim::Acquired(string(item, "refresh_token")?.into()))
+                if let Some(token) = refresh_token(item) {
+                    return Ok(Claim::Acquired(token.into()));
+                }
+                // Only the confirmed owner can retire a corrupt grant. Checking
+                // token presence in the condition would look like a lost race.
+                if self.commit(attempt.owner, &Update::Revoke).await? {
+                    Ok(Claim::NoToken)
+                } else {
+                    Ok(Claim::Changed)
+                }
             }
             Err(e)
                 if e.as_service_error()
@@ -177,7 +208,11 @@ impl Credentials {
 
 impl OAuthStore for Credentials {
     fn load(&self) -> BoxFuture<'_, Result<Grant>> {
-        Box::pin(async move { timeout(TIMEOUT, self.read()).await? })
+        Box::pin(async move { timeout(TIMEOUT, self.read(false)).await? })
+    }
+
+    fn probe(&self) -> BoxFuture<'_, Result<Grant>> {
+        Box::pin(async move { timeout(TIMEOUT, self.read(true)).await? })
     }
 
     fn claim<'a>(&'a self, attempt: &'a Attempt) -> BoxFuture<'a, Result<Claim>> {

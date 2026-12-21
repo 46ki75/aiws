@@ -52,9 +52,9 @@ and the old parameter is usable. Once the legacy version is `green`, sign-in
 targets SSM again. Never copy a rotating grant back to SSM or restore a previous
 refresh token.
 
-If `green` is SSM-only and the OAuth grant is revoked, blocked, or has an
-unresolved claim, a new OAuth version cannot pass release checks. If a refresh
-is running, let it finish first. After Terraform configures `$LATEST` and
+If `green` is SSM-only and the OAuth grant is incomplete, revoked, blocked, or
+has an unresolved claim, a new OAuth version cannot pass release checks. If a
+refresh is running, let it finish first. After Terraform configures `$LATEST` and
 **before** the next release, run `mise run --silent siwc:login stg --candidate`
 (substitute the target environment). This explicitly replaces the grant in the
 expected OAuth table configured on `$LATEST`; it never writes to SSM or moves
@@ -143,9 +143,10 @@ the write. Check the destination and retry with a fresh login if needed. If the
 serving version has only an SSM prefix, the task writes only the access token to
 `aiws-<environment>-siwc-access-token` as a `SecureString` instead.
 
-Lambda checks for a new login on the first request after 60 seconds or sooner
-when renewal is due. It claims the current revision, exchanges the refresh token
-once and stores the replacement before inference. Other workers reuse the result
+On `green`, Lambda loads credentials when an authenticated request needs them.
+It rechecks on the first request after 60 seconds or sooner when renewal is
+due. It claims the current revision, exchanges the refresh token once and stores
+the replacement before inference. Other workers reuse the result
 or return a temporary `503` during contention. There is no scheduled job or
 inference replay. Older SSM-only binaries may keep a cached token until restart.
 
@@ -436,10 +437,11 @@ In GitHub, run **Actions → Release SIWC → Run workflow** on `main`, select
 Local and GitHub releases create or move `blue` first and invoke it with a REST event
 that lacks a gateway key ID. The test checks the executed version and a
 streamed `401` authentication error. OAuth-enabled candidates recheck storage on
-`blue` without exchanging a token. A pending refresh or failed read returns `503`
-instead of passing the probe. If a refresh is still running, retry the release
-once it finishes. For an interrupted refresh, [sign in again](#sign-in-with-chatgpt)
-or use [candidate recovery after an SSM rollback](#migrate-from-an-ssm-access-token).
+`blue` without exchanging a token. The probe returns `503` for a failed read,
+pending refresh, blocked grant or OAuth item without a usable refresh token.
+If a refresh is still running, retry the release once it finishes. For an
+interrupted refresh, [sign in again](#sign-in-with-chatgpt) or use
+[candidate recovery after an SSM rollback](#migrate-from-an-ssm-access-token).
 The test bypasses API Gateway and does not perform inference or verify issuer
 acceptance of the upstream token. If the test fails, `green` stays
 unchanged or absent. Otherwise the [release script](../../../scripts/release_siwc.py)

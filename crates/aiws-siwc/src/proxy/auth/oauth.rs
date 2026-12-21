@@ -50,6 +50,11 @@ pub(super) fn validate_client(id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Check the opaque token format without exposing its value in diagnostics.
+pub fn valid_refresh_token(token: &str) -> bool {
+    !token.is_empty() && token.bytes().all(|byte| byte.is_ascii_graphic())
+}
+
 /// Current credentials and the revision from which an exchange may start.
 pub enum Grant {
     /// Legacy manual access while migrating to an OAuth session.
@@ -90,6 +95,11 @@ pub enum Update {
 pub trait OAuthStore: Send + Sync {
     /// Read the active grant, without claiming it.
     fn load(&self) -> BoxFuture<'_, Result<Grant>>;
+    /// Read the grant for a deployment probe. Stores that omit secrets during
+    /// normal reads should also check that renewal credentials are present.
+    fn probe(&self) -> BoxFuture<'_, Result<Grant>> {
+        self.load()
+    }
     /// Acquire the observed revision exclusively, or resume this same owner.
     fn claim<'a>(&'a self, attempt: &'a Attempt) -> BoxFuture<'a, Result<Claim>>;
     /// Finish a claim exactly once. Return false if ownership was lost.

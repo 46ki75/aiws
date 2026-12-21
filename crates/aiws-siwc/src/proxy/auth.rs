@@ -58,18 +58,13 @@ impl Authorization {
         Self::rotating(Store::active(&redis_url).await?, None)
     }
 
-    pub(super) async fn for_gateway(store: impl OAuthStore + 'static) -> Result<Self> {
-        // Check credentials before accepting the deployment smoke test, but never
-        // consume a refresh token until an authenticated request needs it.
-        let grant = store.load().await?;
-        ensure!(
-            !matches!(grant, Grant::Revoked),
-            "Sign in to ChatGPT before releasing"
-        );
-        Self::rotating(store, Some(grant))
+    pub(super) fn for_gateway(store: impl OAuthStore + 'static) -> Result<Self> {
+        // Load only for authenticated requests and explicit release probes.
+        // A tombstone must not crash the runtime before it can return a 401.
+        Self::rotating(store, Some(Instant::now()))
     }
 
-    fn rotating(store: impl OAuthStore + 'static, initial: Option<Grant>) -> Result<Self> {
+    fn rotating(store: impl OAuthStore + 'static, reload_at: Option<Instant>) -> Result<Self> {
         let endpoint = Url::parse(&format!("{ISSUER}/api/accounts/oauth/token"))?;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -78,10 +73,7 @@ impl Authorization {
             .build()
             .context("Cannot initialize the refresh HTTP client")?;
         let mut session = Session::new(store, http, endpoint);
-        if let Some(grant) = initial {
-            session.reload_at = Some(Instant::now() + RECHECK);
-            session.access = grant.initial_access()?;
-        }
+        session.reload_at = reload_at;
         Ok(Self(Mode::Refresh(Arc::new(Mutex::new(session)))))
     }
 
@@ -126,9 +118,10 @@ impl Authorization {
         if session.closed || session.pending.is_some() {
             return false;
         }
-        match session.store.load().await {
+        match session.store.probe().await {
+            Ok(Grant::Manual(token)) => bearer_header(&token).is_ok(),
+            Ok(Grant::Active(_, access)) => access.is_none_or(|value| value.cached().is_ok()),
             Ok(Grant::Busy | Grant::Revoked) | Err(_) => false,
-            Ok(grant) => grant.initial_access().is_ok(),
         }
     }
 
@@ -446,9 +439,7 @@ impl Session {
                 .json()
                 .await
                 .map_err(|_| Failure::RefreshUncertain)?;
-            if response.refresh_token.is_empty()
-                || !response.refresh_token.bytes().all(|b| b.is_ascii_graphic())
-            {
+            if !oauth::valid_refresh_token(&response.refresh_token) {
                 return Err(Failure::RefreshUncertain);
             }
             return Ok(response);
@@ -461,7 +452,7 @@ impl Session {
                 .await
                 .map_err(|_| Failure::RefreshUncertain)?;
             return Err(match error.error.as_str() {
-                "invalid_client" => Failure::InvalidClient,
+                "invalid_client" | "unauthorized_client" => Failure::InvalidClient,
                 "invalid_grant"
                 | "invalid_refresh_token"
                 | "token_expired"
@@ -470,7 +461,6 @@ impl Session {
                 | "refresh_token_reused" => Failure::Reauthorize,
                 "invalid_request"
                 | "invalid_scope"
-                | "unauthorized_client"
                 | "unsupported_grant_type"
                 | "temporarily_unavailable"
                 | "rate_limit_exceeded" => Failure::Unavailable,
@@ -519,18 +509,6 @@ fn unix_time() -> u64 {
         .elapsed()
         .unwrap_or_default()
         .as_secs()
-}
-
-impl Grant {
-    fn initial_access(self) -> Result<Option<CachedAccess>> {
-        match self {
-            Self::Manual(token) => Ok(Some(CachedAccess::manual(&token)?)),
-            Self::Active(_, Some(access)) => access
-                .cached()
-                .map_err(|_| anyhow::anyhow!("Invalid stored access credential")),
-            _ => Ok(None),
-        }
-    }
 }
 
 impl Access {

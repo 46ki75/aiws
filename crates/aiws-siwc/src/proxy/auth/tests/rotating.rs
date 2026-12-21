@@ -40,7 +40,7 @@ impl Shared {
     }
 
     async fn worker(&self, endpoint: &MockEndpoint) -> Result<Authorization> {
-        let auth = Authorization::for_gateway(self.clone()).await?;
+        let auth = Authorization::for_gateway(self.clone())?;
         let Mode::Refresh(session) = &auth.0 else {
             bail!("expected rotating authorization")
         };
@@ -327,10 +327,43 @@ async fn explicit_scope_denial_survives_malformed_access_metadata() -> Result<()
 }
 
 #[tokio::test]
+async fn revoked_grants_block_release_but_cold_workers_can_handle_reauthorization() -> Result<()> {
+    let store = Shared::default();
+    store.replace(INITIAL, None).await;
+    let endpoint = MockEndpoint::start(
+        CLIENT,
+        [Step::error(
+            INITIAL,
+            StatusCode::BAD_REQUEST,
+            "invalid_grant",
+        )],
+    )
+    .await?;
+    let worker = store.worker(&endpoint).await?;
+    assert_eq!(worker.header(None).await, Err(Failure::Reauthorize));
+    let cold = store.worker(&endpoint).await?;
+    assert!(!cold.ready().await);
+    assert_eq!(cold.header(None).await, Err(Failure::Reauthorize));
+    store.replace("new", Some("signed-in")).await;
+    recheck(&cold).await;
+    assert!(cold.ready().await);
+    assert_eq!(
+        cold.header(None).await.expect("recovered"),
+        "Bearer signed-in"
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn rejected_registrations_require_a_new_login_across_workers() -> Result<()> {
     let mut denied = Step::success(INITIAL, "unusable", "replacement");
     denied.body["scope"] = json!("openid");
     for (step, failure, expected) in [
+        (
+            Step::error(INITIAL, StatusCode::BAD_REQUEST, "unauthorized_client"),
+            Failure::InvalidClient,
+            INITIAL,
+        ),
         (
             Step::error(INITIAL, StatusCode::UNAUTHORIZED, "invalid_client"),
             Failure::InvalidClient,
@@ -353,7 +386,9 @@ async fn rejected_registrations_require_a_new_login_across_workers() -> Result<(
         assert_eq!(other.header(None).await, Err(Failure::Reauthorize));
         recheck(&owner).await;
         assert_eq!(owner.header(None).await, Err(Failure::Reauthorize));
-        assert!(store.worker(&endpoint).await.is_err());
+        let cold = store.worker(&endpoint).await?;
+        assert!(!cold.ready().await);
+        assert_eq!(cold.header(None).await, Err(Failure::Reauthorize));
         assert_eq!(endpoint.remaining().await, 1);
         assert_eq!(store.0.lock().await.revision, revision);
         store.replace("different", Some("signed-in")).await;

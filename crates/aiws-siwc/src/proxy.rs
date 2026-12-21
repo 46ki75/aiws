@@ -110,9 +110,9 @@ impl InferenceProxy {
 
     /// Follow shared OAuth credentials, rechecking the active grant once per active minute.
     /// The host must authenticate each request before setting `GatewayAuthorized`.
-    pub async fn for_gateway_store(store: impl oauth::OAuthStore + 'static) -> Result<Self> {
+    pub fn for_gateway_store(store: impl oauth::OAuthStore + 'static) -> Result<Self> {
         Self::new(
-            Authorization::for_gateway(store).await?,
+            Authorization::for_gateway(store)?,
             ClientAuth::Gateway,
             None,
         )
@@ -449,7 +449,7 @@ fn auth_error(error: Failure) -> Response {
         Failure::InvalidClient => (
             StatusCode::UNAUTHORIZED,
             "authentication_error",
-            "OpenAI rejected the stored OAuth client ID. The proxy operator must sign in again.",
+            "OpenAI rejected the OAuth client for this grant. The proxy operator must sign in again.",
         ),
         Failure::MissingPlanPermission => (
             StatusCode::FORBIDDEN,
