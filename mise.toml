@@ -38,9 +38,16 @@ run = [{ task = "siwc:login", args = ["dev"] }]
 
 [tasks."siwc:login"]
 description = "Sign in with ChatGPT and replace the selected SIWC upstream session"
-usage = 'arg "<environment>" { choices "dev" "stg" "prod" }'
+usage = '''
+arg "<environment>" { choices "dev" "stg" "prod" }
+flag "--candidate" help="Recover the OAuth grant on $LATEST after a rollback to SSM"
+'''
 raw = true
-run = 'python -B scripts/login_siwc.py "${usage_environment?}"'
+run = '''
+set -- "${usage_environment?}"
+if [ "${usage_candidate:-false}" = true ]; then set -- "$@" --candidate; fi
+exec python -B scripts/login_siwc.py "$@"
+'''
 
 [tasks."siwc:check"]
 description = "Check the Rust workspace and SIWC release tooling before packaging"

@@ -52,6 +52,14 @@ and the old parameter is usable. Once the legacy version is `green`, sign-in
 targets SSM again. Never copy a rotating grant back to SSM or restore a previous
 refresh token.
 
+If `green` is SSM-only and the OAuth grant is revoked or blocked, a new OAuth
+version cannot pass startup checks. After Terraform configures `$LATEST` and
+**before** the next release, run `mise run --silent siwc:login stg --candidate`
+(substitute the target environment). This explicitly replaces the grant in the
+expected OAuth table configured on `$LATEST`; it never writes to SSM or moves
+an alias. The table is shared by all OAuth-enabled versions. Then release and
+verify `green`. Do not overlap sign-in with a deployment.
+
 ## Upgrade from two client credentials
 
 Keep the endpoint disabled during migration. [Sign in with ChatGPT](#sign-in-with-chatgpt)
@@ -140,8 +148,9 @@ once and stores the replacement before inference. Other workers reuse the result
 or return a temporary `503` during contention. There is no scheduled job or
 inference replay. Older SSM-only binaries may keep a cached token until restart.
 
-A revoked grant, an interrupted refresh or an uncertain issuer response can
-require a new browser login. If a refresh stays in progress, sign in again;
+If the issuer revokes the grant, rejects the client, or withdraws plan access,
+all workers require a fresh browser login once they read the blocked grant.
+If a refresh stays in progress or its outcome is uncertain, sign in again;
 **never clear the claim or delete the item**. The issuer may have consumed the
 token. Claims do not time out. Only an absent item permits legacy fallback,
 never a read error, invalid grant, revocation or pending claim.

@@ -237,6 +237,39 @@ class LoginTest(unittest.TestCase):
             int(item["expires_at"]["N"]) - int(item["refresh_at"]["N"]), 60
         )
 
+    def test_candidate_login_replaces_a_tombstone_even_if_green_uses_ssm(self):
+        latest = [self.rotating[0], self.rotating[2]]
+        self.read.side_effect = [
+            *latest,
+            b'{"revision":"revoked"}',
+            json.dumps(self.credentials).encode(),
+            *latest,
+        ]
+        login(candidate=True)
+        configs = [
+            call.args[0]
+            for call in self.read.call_args_list
+            if "get-function-configuration" in call.args[0]
+        ]
+        self.assertEqual(len(configs), 2)
+        for args in configs:
+            self.assertEqual(args[args.index("--qualifier") + 1], "$LATEST")
+        self.write.assert_called_once()
+        args = self.write.call_args.args[0]
+        self.assertIn("put-item", args)
+        self.assertEqual(args[args.index("--table-name") + 1], "aiws-dev-oauth")
+        self.assertEqual(
+            json.loads(args[args.index("--expression-attribute-values") + 1]),
+            {":prior": {"S": "revoked"}},
+        )
+
+    def test_candidate_login_never_targets_ssm_or_another_table(self):
+        for config in [self.legacy[2], b'{"table":"aiws-prod-oauth"}']:
+            self.read.side_effect = [self.rotating[0], config]
+            with self.assertRaisesRegex(SystemExit, "destination"):
+                login(candidate=True)
+            self.write.assert_not_called()
+
     def test_changed_destination_during_browser_login_stops_before_writing(self):
         for before, after in [
             (self.legacy, self.rotating[:3]),

@@ -23,7 +23,7 @@ def query(*args, expression):
         raise SystemExit("Could not verify the SIWC credential destination") from None
 
 
-def destination(environment):
+def destination(environment, *, candidate):
     expected = ACCOUNTS[environment]
     account = subprocess.check_output(
         [*AWS, "sts", "get-caller-identity", "--query", "Account", "--output", "text"]
@@ -32,27 +32,29 @@ def destination(environment):
         raise SystemExit(
             f"Select credentials for the {environment} AWS account ({expected})"
         )
-    # A Terraform apply changes $LATEST, not the version serving requests. Only
-    # select $LATEST for first provisioning, when there is no live alias yet.
+    # Terraform changes $LATEST, not green. Target the next release only
+    # for first provisioning or explicit recovery after an SSM rollback.
     function = f"aiws-{environment}-siwc"
-    aliases = query(
+    qualifier = "$LATEST"
+    if not candidate and "green" in query(
         "lambda",
         "list-aliases",
         "--function-name",
         function,
         expression="Aliases[].Name",
-    )
+    ):
+        qualifier = "green"
     config = query(
         "lambda",
         "get-function-configuration",
         "--function-name",
         function,
         "--qualifier",
-        "green" if "green" in aliases else "$LATEST",
+        qualifier,
         expression="{table:Environment.Variables.AIWS_SIWC_OAUTH_TABLE,prefix:Environment.Variables.AIWS_SIWC_PARAMETER_PREFIX}",
     )
     table = config["table"]
-    if table is None and config["prefix"] == function:
+    if not candidate and table is None and config["prefix"] == function:
         return None
     if table != f"aiws-{environment}-oauth":
         raise SystemExit(
@@ -146,10 +148,10 @@ def register(table, prior, credentials, access, *, issued_at=None):
     )
 
 
-def login(environment="dev"):
+def login(environment="dev", *, candidate=False):
     if not os.environ.get("AIWS_SIWC_HOST_ID"):
         raise SystemExit("Set AIWS_SIWC_HOST_ID to this host's stable UUIDv4")
-    table = destination(environment)
+    table = destination(environment, candidate=candidate)
     prior = revision(table) if table is not None else None
     # Capture only stdout: the browser prompt and fallback URL go to stderr.
     raw = subprocess.check_output(
@@ -168,7 +170,7 @@ def login(environment="dev"):
     access = token(credentials, "access_token")
     # Browser consent can take minutes. Recheck the account and serving store,
     # but keep the original revision for the conditional write.
-    if destination(environment) != table:
+    if destination(environment, candidate=candidate) != table:
         raise SystemExit("SIWC credential destination changed; restart sign-in")
     if table is not None:
         register(table, prior, credentials, access, issued_at=issued_at)
@@ -203,8 +205,14 @@ def login(environment="dev"):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("environment", choices=ACCOUNTS, nargs="?", default="dev")
+    parser.add_argument(
+        "--candidate",
+        action="store_true",
+        help="Recover the OAuth table configured on $LATEST, never the legacy SSM parameter",
+    )
+    args = parser.parse_args()
     try:
-        login(parser.parse_args().environment)
+        login(args.environment, candidate=args.candidate)
     except FileNotFoundError as error:
         raise SystemExit(f"Command not found: {error.filename}") from None
     except subprocess.CalledProcessError as error:
