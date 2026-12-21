@@ -22,6 +22,36 @@ Future Terraform configuration updates affect `$LATEST`; a separate release
 is required to publish versioned settings. Function deletion is blocked. Do not
 use the Terraform role for [local releases](#local-working-tree-dev-only).
 
+## Migrate from an SSM access token
+
+Migrate dev first, then staging and production. The existing access token cannot
+be converted into a refresh token. Keep `legacy_ssm = true` in each existing
+root until that environment no longer needs the old version for rollback.
+
+1. [Update bootstrap](../../../bootstrap/DEPLOY.md#deploy-bootstrap), preserving the
+   GitHub OIDC mode. Verify the `RotateUpstreamGrant` boundary statement in all
+   target accounts before merging the Terraform changes that depend on it.
+2. Apply Terraform. Expect in-place updates to the credentials policy and
+   `$LATEST` environment, not code, tables, aliases or public mappings.
+3. [Release SIWC](#deploy-or-roll-back). Until the first grant exists, the new
+   version can read the existing `SecureString`. A release smoke test does not
+   check whether that token still works.
+4. After verifying `green`, [sign in once](#sign-in-with-chatgpt). Confirm the
+   task reports `aiws-<environment>-oauth`, not the SSM parameter. Verify
+   authorized inference. After renewal, check that `revision` changed and
+   `expires_at` advanced using a DynamoDB projection of **only those fields**.
+
+To retire SSM, remove `legacy_ssm = true` from that root, apply Terraform and
+release again. This removes the role's SSM read permission immediately and omits
+`AIWS_SIWC_PARAMETER_PREFIX` from the new version. It does not delete the old
+parameter. Have an administrator retire it separately after the rollback window.
+
+Rolling back code does not roll back credentials. Prefer a version that supports
+DynamoDB. Only revert to an SSM-only version if `legacy_ssm = true` is applied
+and the old parameter is usable. Once the legacy version is `green`, sign-in
+targets SSM again. Never copy a rotating grant back to SSM or restore a previous
+refresh token.
+
 ## Upgrade from two client credentials
 
 Keep the endpoint disabled during migration. [Sign in with ChatGPT](#sign-in-with-chatgpt)
@@ -51,8 +81,9 @@ Check [regional logging](../../../bootstrap/DEPLOY.md#api-gateway-logging),
 [DNS validation](../../../bootstrap/DEPLOY.md#proxy-domains),
 [account-wide JWT issuance](../account-baseline/DEPLOY.md#check-the-account) and
 [regional concurrency](#enable-the-endpoint) before applying. Each root reserves
-20 Lambda executions. For GitHub releases, enable GitHub OIDC in the stack so
-Terraform can create the separate release role. Require approval in
+20 Lambda executions. For a new installation, omit `legacy_ssm = true` from the
+root. For GitHub releases, enable GitHub OIDC in the stack so Terraform can
+create the separate release role. Require approval in
 `aiws-<environment>` and restrict deployments to `main`. Approval allows
 running code with the Lambda execution role.
 
@@ -79,24 +110,41 @@ to Terraform, GitHub Actions, or inference clients.
 
 ## Sign in with ChatGPT
 
-For sign-in and local builds, run `mise install` and `rustup toolchain install --no-self-update`
-from the repository root. Use AWS CLI v2 with target-account credentials that allow
-`ssm:PutParameter`, not the Terraform role. Export `AIWS_SIWC_HOST_ID` in your shell profile. If this host
-has no ID yet, run `python -m uuid` once and reuse the resulting UUIDv4.
-The task does not load `.env`.
+This is the shared **upstream** login, separate from gateway credentials and
+per-caller message history. Run `mise install` and `rustup toolchain install --no-self-update`
+from the repository root. Export `AIWS_SIWC_HOST_ID` in your shell profile. If
+this host has no ID yet, run `python -m uuid` once and reuse that UUIDv4. The task
+does not load `.env`.
+
+Use AWS CLI v2 with a target-account administrator profile, not the Terraform or
+release role. The task checks the STS account and needs `lambda:ListAliases` and
+`lambda:GetFunctionConfiguration` on the function, plus `dynamodb:GetItem` and
+`dynamodb:PutItem` on the `active` key of `aiws-<environment>-oauth` in
+`ap-northeast-1`. Only an SSM-only deployment needs `ssm:PutParameter` instead.
 
 ```sh
 mise run --silent siwc:login stg  # dev, stg, or prod
 ```
 
-The task checks the selected AWS account before opening your browser. Grant ChatGPT
-plan access. The task writes only the access token to `aiws-<environment>-siwc-access-token`
-as a `SecureString` in `ap-northeast-1` using the default `aws/ssm` key. It
-replaces the previous value without changing gateway keys or Lambda versions.
+Grant ChatGPT plan access in the browser. The task follows the configuration of
+`green` (or `$LATEST` if there is no `green` yet). It conditionally replaces one
+DynamoDB item containing the issued client ID, access and refresh tokens, revision
+and renewal times. A newer login or completed rotation during sign-in prevents
+the write. Check the destination and retry with a fresh login if needed. If the
+serving version has only an SSM prefix, the task writes only the access token to
+`aiws-<environment>-siwc-access-token` as a `SecureString` instead.
 
-Repeat the task when the access token expires. There is no automatic refresh.
-Lambda loads the token at cold start; warm instances
-keep their previous value. Rolling back a release does not roll back secrets.
+Lambda checks for a new login on the first request after 60 seconds or sooner
+when renewal is due. It claims the current revision, exchanges the refresh token
+once and stores the replacement before inference. Other workers reuse the result
+or return a temporary `503` during contention. There is no scheduled job or
+inference replay. Older SSM-only binaries may keep a cached token until restart.
+
+A revoked grant, an interrupted refresh or an uncertain issuer response can
+require a new browser login. If a refresh stays in progress, sign in again;
+**never clear the claim or delete the item**. The issuer may have consumed the
+token. Claims do not time out. Only an absent item permits legacy fallback,
+never a read error, invalid grant, revocation or pending claim.
 
 ## Client authentication
 
