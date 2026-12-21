@@ -373,23 +373,26 @@ impl Session {
                     .access
                     .ok_or(Failure::Unavailable)
                     .and_then(|value| value.validate(started, issued_at));
-                let (shared, result) = match access {
+                match access {
                     Ok((cached, shared)) => {
                         self.access = Some(cached);
-                        (Some(shared), Ok(()))
+                        (Update::Rotate(response.refresh_token, Some(shared)), Ok(()))
                     }
-                    Err(Failure::MissingPlanPermission) => {
-                        (None, self.block(Failure::MissingPlanPermission))
-                    }
+                    Err(Failure::MissingPlanPermission) => (
+                        Update::RequireLogin(Some(response.refresh_token)),
+                        self.block(Failure::MissingPlanPermission),
+                    ),
                     Err(error) => {
                         self.retry_at = Instant::now() + RETRY_DELAY;
-                        (None, Err(error))
+                        (Update::Rotate(response.refresh_token, None), Err(error))
                     }
-                };
-                (Update::Rotate(response.refresh_token, shared), result)
+                }
             }
             Err(Failure::Reauthorize) => (Update::Revoke, self.block(Failure::Reauthorize)),
-            Err(Failure::InvalidClient) => (Update::Keep, self.block(Failure::InvalidClient)),
+            Err(Failure::InvalidClient) => (
+                Update::RequireLogin(None),
+                self.block(Failure::InvalidClient),
+            ),
             // The issuer may already have consumed the token. Leave the durable claim
             // in place rather than letting another process replay the same token.
             Err(Failure::RefreshUncertain) => return self.block(Failure::RefreshUncertain),
@@ -437,7 +440,9 @@ impl Session {
             }
             return Ok(response);
         }
-        if response.status().is_client_error() {
+        // A proxy timeout or gateway error may hide a successful exchange,
+        // even if the gateway returned an OAuth-shaped error body.
+        if matches!(response.status().as_u16(), 400 | 401 | 403 | 429) {
             let error = response
                 .json::<OAuthError>()
                 .await
@@ -455,24 +460,15 @@ impl Session {
                 | "unauthorized_client"
                 | "unsupported_grant_type"
                 | "temporarily_unavailable"
-                | "server_error"
                 | "rate_limit_exceeded" => Failure::Unavailable,
                 _ => Failure::RefreshUncertain,
             });
-        } else if response.status().is_server_error() {
-            // A gateway error may hide a successful exchange. Only a definite
-            // OAuth error lets us safely release the claim for another attempt.
-            return match response.json::<OAuthError>().await {
-                Ok(error)
-                    if matches!(
-                        error.error.as_str(),
-                        "temporarily_unavailable" | "server_error"
-                    ) =>
-                {
-                    Err(Failure::Unavailable)
-                }
-                _ => Err(Failure::RefreshUncertain),
-            };
+        }
+        if response.status() == axum::http::StatusCode::SERVICE_UNAVAILABLE
+            && let Ok(error) = response.json::<OAuthError>().await
+            && error.error == "temporarily_unavailable"
+        {
+            return Err(Failure::Unavailable);
         }
         Err(Failure::RefreshUncertain)
     }

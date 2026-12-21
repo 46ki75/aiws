@@ -56,7 +56,7 @@ pub enum Grant {
     Manual(String),
     /// An active registration and optional shared access token.
     Active(Attempt, Option<Access>),
-    /// The grant was revoked. Do not fall back to a previous credential.
+    /// The grant was revoked or requires fresh consent. Never fall back to an old login.
     Revoked,
     /// Another worker owns the refresh. Never steal a claim by elapsed time.
     Busy,
@@ -80,6 +80,8 @@ pub enum Update {
     Keep,
     /// Replace the refresh token, even if the returned access token was unusable.
     Rotate(String, Option<Access>),
+    /// Quarantine a rejected registration, retaining the replacement token if issued.
+    RequireLogin(Option<String>),
     /// Leave a tombstone rather than permitting replay of a revoked token.
     Revoke,
 }

@@ -138,6 +138,17 @@ impl Credentials {
             Update::Revoke => request
                 .update_expression("SET revision = :owner, revoked = :yes REMOVE claim_id, refresh_token, access_token, refresh_at, expires_at")
                 .expression_attribute_values(":yes", Bool(true)),
+            Update::RequireLogin(replacement) => {
+                // Use the same tombstone fence as revocation. Only a new login
+                // may replace the item, even if the issuer sent a new token.
+                let request = request.expression_attribute_values(":yes", Bool(true));
+                if let Some(token) = replacement {
+                    request.update_expression("SET revision = :owner, revoked = :yes, refresh_token = :next REMOVE claim_id, access_token, refresh_at, expires_at")
+                        .expression_attribute_values(":next", S(token.clone()))
+                } else {
+                    request.update_expression("SET revision = :owner, revoked = :yes REMOVE claim_id, access_token, refresh_at, expires_at")
+                }
+            }
             Update::Rotate(token, access) => {
                 let request = request.expression_attribute_values(":next", S(token.clone()));
                 if let Some(access) = access {

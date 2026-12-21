@@ -31,7 +31,11 @@ return {'acquired', token}
 const FINISH: &str = r"
 if redis.call('HGET', KEYS[1], 'last_commit') == ARGV[1] then return 1 end
 if redis.call('HGET', KEYS[1], 'claim') ~= ARGV[1] then return 0 end
-if ARGV[2] == 'replace' then
+if ARGV[2] == 'block' then
+    -- Keep the existing tombstone format so even older workers cannot claim it.
+    local token = ARGV[3] ~= '' and ARGV[3] or redis.call('HGET', KEYS[1], 'refresh_token')
+    redis.call('HSET', KEYS[1], 'blocked_refresh_token', token, 'refresh_token', '', 'claim', '', 'last_commit', ARGV[1])
+elseif ARGV[2] == 'replace' then
     redis.call('HSET', KEYS[1], 'refresh_token', ARGV[3], 'claim', '', 'last_commit', ARGV[1])
 else
     redis.call('HSET', KEYS[1], 'claim', '', 'last_commit', ARGV[1])
@@ -186,6 +190,7 @@ impl Store {
         let (operation, token) = match update {
             Update::Keep => ("keep", ""),
             Update::Rotate(token, _) => ("replace", token.as_str()),
+            Update::RequireLogin(token) => ("block", token.as_deref().unwrap_or_default()),
             // Leave a tombstone so an old bootstrap value cannot recreate the grant.
             Update::Revoke => ("replace", ""),
         };

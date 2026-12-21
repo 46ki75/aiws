@@ -11,6 +11,7 @@ struct State {
     manual: Option<String>,
     revision: String,
     refresh: String,
+    needs_login: bool,
     access: Option<Access>,
     owner: Option<Uuid>,
     lost_claim: bool,
@@ -65,7 +66,7 @@ impl OAuthStore for Shared {
             if state.owner.is_some() {
                 return Ok(Grant::Busy);
             }
-            if state.refresh.is_empty() {
+            if state.needs_login || state.refresh.is_empty() {
                 return Ok(Grant::Revoked);
             }
             Ok(Grant::Active(
@@ -106,6 +107,13 @@ impl OAuthStore for Shared {
                 Update::Rotate(token, access) => {
                     state.refresh = token.clone();
                     state.access = access.clone();
+                }
+                Update::RequireLogin(token) => {
+                    if let Some(token) = token {
+                        state.refresh = token.clone();
+                    }
+                    state.access = None;
+                    state.needs_login = true;
                 }
                 Update::Revoke => {
                     state.refresh.clear();
@@ -272,6 +280,70 @@ async fn never_forward_a_token_that_expired_during_commit() -> Result<()> {
     let worker = store.worker(&endpoint).await?;
     assert_eq!(worker.header(None).await, Err(Failure::Unavailable));
     assert_eq!(store.0.lock().await.refresh, "rotated");
+    Ok(())
+}
+
+#[tokio::test]
+async fn generic_gateway_and_timeout_errors_cannot_release_a_claim() -> Result<()> {
+    for (status, code) in [
+        (StatusCode::GATEWAY_TIMEOUT, "server_error"),
+        (StatusCode::BAD_GATEWAY, "temporarily_unavailable"),
+        (StatusCode::REQUEST_TIMEOUT, "temporarily_unavailable"),
+        (StatusCode::INTERNAL_SERVER_ERROR, "server_error"),
+    ] {
+        let store = Shared::default();
+        store.replace(INITIAL, None).await;
+        let endpoint = MockEndpoint::start(CLIENT, [Step::error(INITIAL, status, code)]).await?;
+        let owner = store.worker(&endpoint).await?;
+        let other = store.worker(&endpoint).await?;
+        assert_eq!(
+            owner.header(None).await,
+            Err(Failure::RefreshUncertain),
+            "{status}"
+        );
+        assert_eq!(other.header(None).await, Err(Failure::RefreshInProgress));
+        assert!(store.0.lock().await.owner.is_some());
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_registrations_require_a_new_login_across_workers() -> Result<()> {
+    let mut denied = Step::success(INITIAL, "unusable", "replacement");
+    denied.body["scope"] = json!("openid");
+    for (step, failure, expected) in [
+        (
+            Step::error(INITIAL, StatusCode::UNAUTHORIZED, "invalid_client"),
+            Failure::InvalidClient,
+            INITIAL,
+        ),
+        (denied, Failure::MissingPlanPermission, "replacement"),
+    ] {
+        let store = Shared::default();
+        store.replace(INITIAL, None).await;
+        let endpoint = MockEndpoint::start(
+            CLIENT,
+            [step, Step::success(expected, "unexpected", "wrong")],
+        )
+        .await?;
+        let owner = store.worker(&endpoint).await?;
+        let other = store.worker(&endpoint).await?;
+        assert_eq!(owner.header(None).await, Err(failure));
+        assert_eq!(store.0.lock().await.refresh, expected);
+        let revision = store.0.lock().await.revision.clone();
+        assert_eq!(other.header(None).await, Err(Failure::Reauthorize));
+        recheck(&owner).await;
+        assert_eq!(owner.header(None).await, Err(Failure::Reauthorize));
+        assert!(store.worker(&endpoint).await.is_err());
+        assert_eq!(endpoint.remaining().await, 1);
+        assert_eq!(store.0.lock().await.revision, revision);
+        store.replace("different", Some("signed-in")).await;
+        recheck(&owner).await;
+        assert_eq!(
+            owner.header(None).await.expect("recovered"),
+            "Bearer signed-in"
+        );
+    }
     Ok(())
 }
 

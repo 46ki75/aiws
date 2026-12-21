@@ -134,10 +134,12 @@ async fn rotation_publishes_both_tokens_only_for_the_owner_and_acknowledges_lost
 #[tokio::test]
 async fn transient_and_terminal_outcomes_do_not_restore_consumed_tokens() -> Result<()> {
     let owner = Uuid::new_v4();
-    let mut aws = Aws::start(vec![ok(), ok(), ok()]).await?;
+    let mut aws = Aws::start(vec![ok(), ok(), ok(), ok(), ok()]).await?;
     let store = aws.credentials();
     for update in [
         Update::Keep,
+        Update::RequireLogin(None),
+        Update::RequireLogin(Some("replacement".into())),
         Update::Revoke,
         Update::Rotate("replacement".into(), None),
     ] {
@@ -147,6 +149,20 @@ async fn transient_and_terminal_outcomes_do_not_restore_consumed_tokens() -> Res
         let expression = request["UpdateExpression"].as_str().expect("expression");
         match update {
             Update::Keep => assert_eq!(expression, "SET revision = :owner REMOVE claim_id"),
+            Update::RequireLogin(replacement) => {
+                assert!(expression.contains("revoked = :yes"));
+                assert!(
+                    expression.contains("REMOVE claim_id, access_token, refresh_at, expires_at")
+                );
+                assert_eq!(
+                    expression.contains("refresh_token = :next"),
+                    replacement.is_some()
+                );
+                assert_eq!(
+                    request["ExpressionAttributeValues"][":next"]["S"],
+                    json!(replacement)
+                );
+            }
             Update::Revoke => assert!(
                 expression.contains("revoked = :yes REMOVE claim_id, refresh_token, access_token")
             ),

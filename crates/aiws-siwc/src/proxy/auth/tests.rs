@@ -256,6 +256,38 @@ async fn an_uncertain_exchange_leaves_a_claim_and_does_not_replay_the_token() ->
 
 #[tokio::test]
 #[ignore = "requires a test Redis database at AIWS_SIWC_TEST_REDIS_URL"]
+async fn rejected_redis_registrations_cannot_be_reclaimed_or_reseeded() -> Result<()> {
+    for replacement in [None, Some("rotated")] {
+        let redis = TestRedis::from_env()?;
+        let store = Store::open_for_test(&redis.url, &redis.client_id, Some(INITIAL)).await?;
+        let attempt = store.prepare_claim().await?;
+        assert!(matches!(store.claim(&attempt).await?, Claim::Acquired(_)));
+        let update = Update::RequireLogin(replacement.map(String::from));
+        assert!(store.finish(attempt.owner, &update).await?);
+        assert!(store.finish(attempt.owner, &update).await?);
+        let other = redis.store().await?;
+        assert!(matches!(
+            other.claim(&other.prepare_claim().await?).await?,
+            Claim::NoToken
+        ));
+        let fields = other.fields().await?;
+        assert_eq!(
+            fields["blocked_refresh_token"],
+            replacement.unwrap_or(INITIAL)
+        );
+        assert!(fields["refresh_token"].is_empty());
+        assert!(
+            Store::activate(&redis.url, &redis.client_id, INITIAL)
+                .await
+                .is_err()
+        );
+        other.delete().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a test Redis database at AIWS_SIWC_TEST_REDIS_URL"]
 async fn redis_commit_is_owner_checked_and_idempotent() -> Result<()> {
     let redis = TestRedis::from_env()?;
     let store = Store::open_for_test(&redis.url, &redis.client_id, Some(INITIAL)).await?;
