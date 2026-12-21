@@ -8,6 +8,10 @@ use serde_json::json;
 
 use super::*;
 
+async fn handle(router: Router, request: Request) -> Result<Response, Infallible> {
+    super::handle(router, request, None).await
+}
+
 fn key_event(path: &str, source_ip: Option<&str>) -> Result<LambdaRequest> {
     rest_event(path, source_ip, Some("pi"), json!(null))
 }
@@ -26,7 +30,7 @@ fn jwt_event(path: &str, source_ip: Option<&str>) -> Result<LambdaRequest> {
     )
 }
 
-fn rest_event(
+pub(crate) fn rest_event(
     path: &str,
     source_ip: Option<&str>,
     key_id: Option<&str>,
@@ -55,6 +59,34 @@ fn rest_event(
         "body": "e30="
     });
     Ok(serde_json::from_str(&event.to_string())?)
+}
+
+#[test]
+fn history_never_shares_a_scope_between_callers_of_the_same_jwt_role() {
+    let subject = "arn:aws:iam::741297776677:role/aiws-dev-jwt";
+    let first = json!({"sub":subject,"jti":"first"});
+    let other = json!({"sub":subject,"jti":"second"});
+    assert_eq!(jwt_principal(&json!({"sub":subject})), None);
+    assert_eq!(jwt_principal(&json!({"sub":subject,"jti":" "})), None);
+    assert_ne!(jwt_principal(&first), jwt_principal(&other));
+    assert_ne!(
+        jwt_principal(&first),
+        Some(principal(&["api-key", "first"]))
+    );
+    let user = |id, token| {
+        json!({
+            "sub": subject, "jti": token,
+            "https://sts.amazonaws.com/": {"identity_store_arn":"store", "identity_store_user_id":id}
+        })
+    };
+    assert_eq!(
+        jwt_principal(&user("alice", "a")),
+        jwt_principal(&user("alice", "b"))
+    );
+    assert_ne!(
+        jwt_principal(&user("alice", "a")),
+        jwt_principal(&user("bob", "a"))
+    );
 }
 
 #[tokio::test]

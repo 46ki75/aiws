@@ -5,6 +5,8 @@ use std::process::ExitCode;
 #[cfg(unix)]
 mod gateway;
 #[cfg(unix)]
+mod history;
+#[cfg(unix)]
 mod parameters;
 
 #[cfg(unix)]
@@ -32,9 +34,11 @@ async fn main() -> ExitCode {
 async fn run() -> anyhow::Result<()> {
     use anyhow::Context;
 
-    let proxy = parameters::load_proxy().await?;
+    let (proxy, history) = parameters::load_proxy().await?;
     let router = proxy.router();
-    let service = lambda_http::service_fn(move |request| gateway::handle(router.clone(), request));
+    let service = lambda_http::service_fn(move |request| {
+        gateway::handle(router.clone(), request, history.clone())
+    });
     let result = lambda_http::run_with_streaming_response(service).await;
     proxy.close().await?;
     result

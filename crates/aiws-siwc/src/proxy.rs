@@ -31,7 +31,7 @@ const REQUEST_ID: &str = "x-request-id";
 
 mod auth;
 mod chat;
-mod history;
+pub(crate) mod history;
 mod input;
 mod messages;
 mod output;
@@ -43,11 +43,10 @@ struct Proxy {
     http: reqwest::Client,
     upstream: Url,
     authorization: Authorization,
-    history: Option<history::Store>,
 }
 
 impl Proxy {
-    fn new(authorization: Authorization, history: Option<history::Store>) -> Result<Self> {
+    fn new(authorization: Authorization) -> Result<Self> {
         Ok(Self {
             http: reqwest::Client::builder()
                 .redirect(reqwest::redirect::Policy::none())
@@ -57,7 +56,6 @@ impl Proxy {
                 .context("Cannot initialize the Responses HTTP client")?,
             upstream: Url::parse(&format!("{}/responses", super::RESOURCE))?,
             authorization,
-            history,
         })
     }
 }
@@ -125,9 +123,9 @@ impl InferenceProxy {
         client_auth: ClientAuth,
         history: Option<history::Store>,
     ) -> Result<Self> {
-        let proxy = Proxy::new(authorization.clone(), history)?;
+        let proxy = Proxy::new(authorization.clone())?;
         Ok(Self {
-            router: router(proxy, client_auth),
+            router: router(proxy, client_auth, history),
             authorization,
         })
     }
@@ -283,11 +281,16 @@ fn authentication_error(messages: bool, message: &str) -> Response {
     }
 }
 
-fn router(proxy: Proxy, auth: ClientAuth) -> Router {
+fn router(proxy: Proxy, auth: ClientAuth, history: Option<history::Store>) -> Router {
+    let mut messages = messages::router();
+    if let Some(store) = history {
+        let store: Arc<dyn history::ThreadStore> = Arc::new(store);
+        messages = messages.layer(axum::Extension(store));
+    }
     Router::new()
         .route(PATH, post(responses))
         .merge(chat::router())
-        .merge(messages::router())
+        .merge(messages)
         .route_layer(middleware::from_fn_with_state(auth, authorize_client))
         .with_state(Arc::new(proxy))
 }
