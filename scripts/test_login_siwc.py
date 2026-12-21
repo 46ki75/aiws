@@ -34,29 +34,38 @@ class LoginCliTest(unittest.TestCase):
             "AWS_EC2_METADATA_DISABLED": "true",
             "AWS_MAX_ATTEMPTS": "1",
         }
-        with HTTPServer(("127.0.0.1", 0), DynamoDB) as server:
-            server.timeout = 5
-            Thread(target=server.handle_request, daemon=True).start()
-            endpoint = f"http://127.0.0.1:{server.server_port}"
-            self.enterContext(patch.dict(os.environ, env, clear=True))
-            self.enterContext(
-                patch(
-                    "login_siwc.AWS",
-                    [*AWS, "--no-sign-request", "--endpoint-url", endpoint],
-                )
+        # Bound the HTTP read, not CLI startup on a busy runner. A one-shot
+        # accept timeout can leave a listening socket with no request handler.
+        server = self.enterContext(HTTPServer(("127.0.0.1", 0), DynamoDB))
+        Thread(target=server.serve_forever, args=(0.05,), daemon=True).start()
+        self.addCleanup(server.shutdown)
+        endpoint = f"http://127.0.0.1:{server.server_port}"
+        self.enterContext(patch.dict(os.environ, env, clear=True))
+        self.enterContext(
+            patch(
+                "login_siwc.AWS",
+                [
+                    *AWS,
+                    "--no-sign-request",
+                    "--endpoint-url",
+                    endpoint,
+                    "--cli-read-timeout",
+                    "5",
+                ],
             )
-            with redirect_stdout(io.StringIO()):
-                register(
-                    "test-table",
-                    {"id": "active", "revision": {"S": "previous"}},
-                    {
-                        "client_id": "test_client",
-                        "refresh_token": "synthetic-refresh",
-                        "token_type": "Bearer",
-                        "expires_in": 600,
-                    },
-                    "synthetic-access",
-                )
+        )
+        with redirect_stdout(io.StringIO()):
+            register(
+                "test-table",
+                {"id": "active", "revision": {"S": "previous"}},
+                {
+                    "client_id": "test_client",
+                    "refresh_token": "synthetic-refresh",
+                    "token_type": "Bearer",
+                    "expires_in": 600,
+                },
+                "synthetic-access",
+            )
         (request,) = requests
         self.assertEqual(request["ConditionExpression"], "revision = :prior")
         self.assertEqual(request["Item"]["access_token"], {"S": "synthetic-access"})
