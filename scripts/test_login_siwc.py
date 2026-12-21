@@ -90,6 +90,8 @@ class LoginTest(unittest.TestCase):
             b'["green"]',
             b'{"prefix":"aiws-dev-siwc","table":null}',
         ]
+        self.dual = b'{"prefix":"aiws-dev-siwc","table":"aiws-dev-oauth"}'
+        self.rollback = [self.legacy[0], self.dual, self.legacy[2]]
         self.rotating = [
             b"741297776677",
             b'["green"]',
@@ -151,6 +153,81 @@ class LoginTest(unittest.TestCase):
             self.assertEqual(args[args.index(flag) + 1], value)
         self.assertEqual(self.write.call_args.kwargs["input"], b"synthetic-access")
         self.assertNotIn("synthetic-", str(args) + self.output.getvalue())
+
+    def test_prepare_legacy_rollback_writes_only_a_fresh_access_token(self):
+        self.read.side_effect = [
+            *self.rollback,
+            json.dumps(self.credentials),
+            *self.rollback,
+        ]
+        with patch("login_siwc.time.time", return_value=1_800_000_000):
+            login(legacy_version="6")
+        calls = [call.args[0] for call in self.read.call_args_list]
+        self.assertEqual(
+            [
+                args[args.index("--qualifier") + 1]
+                for args in calls
+                if "--qualifier" in args
+            ],
+            ["$LATEST", "6", "$LATEST", "6"],
+        )
+        self.assertEqual(sum("get-caller-identity" in args for args in calls), 2)
+        self.assertFalse(any("dynamodb" in args for args in calls))
+        self.write.assert_called_once()
+        args = self.write.call_args.args[0]
+        self.assertIn("put-parameter", args)
+        self.assertEqual(args[args.index("--name") + 1], "aiws-dev-siwc-access-token")
+        self.assertEqual(args[args.index("--type") + 1], "SecureString")
+        self.assertEqual(args[args.index("--value") + 1], "file:///dev/stdin")
+        self.assertEqual(self.write.call_args.kwargs["input"], b"synthetic-access")
+        self.assertIn("2027-01-15 09:00:00 UTC", self.output.getvalue())
+        self.assertNotIn("synthetic-", str(args) + self.output.getvalue())
+
+    def test_legacy_rollback_requires_a_numbered_ssm_only_version_and_enabled_ssm(self):
+        account = self.legacy[0]
+        for version, reads in [
+            ("green", []),
+            ("$LATEST", []),
+            ("0", []),
+            ("6", [b"722285836028"]),
+            ("6", [account, b'{"prefix":null,"table":"aiws-dev-oauth"}']),
+            ("6", [account, self.legacy[2]]),
+            ("6", [account, self.dual, self.dual]),
+            ("6", [account, self.dual, b'{"prefix":"aiws-prod-siwc","table":null}']),
+        ]:
+            with self.subTest(version=version, reads=reads):
+                self.read.side_effect = reads
+                with self.assertRaises(SystemExit):
+                    login(legacy_version=version)
+                self.write.assert_not_called()
+
+    def test_legacy_rollback_rechecks_account_and_ssm_before_writing(self):
+        for after in [
+            [b"722285836028"],
+            [self.legacy[0], b'{"prefix":null,"table":"aiws-dev-oauth"}'],
+        ]:
+            self.read.side_effect = [
+                *self.rollback,
+                json.dumps(self.credentials),
+                *after,
+            ]
+            with self.assertRaises(SystemExit):
+                login(legacy_version="6")
+            self.write.assert_not_called()
+
+    def test_legacy_rollback_rejects_unusable_or_expired_credentials(self):
+        for change in [{"token_type": "MAC"}, {"expires_in": None}, {"expires_in": 1}]:
+            self.read.side_effect = [
+                *self.rollback,
+                json.dumps(self.credentials | change),
+                *self.rollback,
+            ]
+            with (
+                patch("login_siwc.time.time", side_effect=[1000, 1002]),
+                self.assertRaises(SystemExit),
+            ):
+                login(legacy_version="6")
+            self.write.assert_not_called()
 
     def test_target_account_and_parameter_must_match(self):
         for target, account in [("stg", b"211307046118"), ("prod", b"722285836028")]:

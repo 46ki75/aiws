@@ -9,6 +9,7 @@ import time
 import uuid
 
 from aws_accounts import ACCOUNTS
+from release_siwc import version
 
 AWS = ["aws", "--region", "ap-northeast-1", "--no-cli-pager"]
 
@@ -23,7 +24,19 @@ def query(*args, expression):
         raise SystemExit("Could not verify the SIWC credential destination") from None
 
 
-def destination(environment, *, candidate):
+def configuration(function, qualifier):
+    return query(
+        "lambda",
+        "get-function-configuration",
+        "--function-name",
+        function,
+        "--qualifier",
+        qualifier,
+        expression="{table:Environment.Variables.AIWS_SIWC_OAUTH_TABLE,prefix:Environment.Variables.AIWS_SIWC_PARAMETER_PREFIX}",
+    )
+
+
+def destination(environment, *, candidate, legacy_version):
     expected = ACCOUNTS[environment]
     account = subprocess.check_output(
         [*AWS, "sts", "get-caller-identity", "--query", "Account", "--output", "text"]
@@ -32,9 +45,22 @@ def destination(environment, *, candidate):
         raise SystemExit(
             f"Select credentials for the {environment} AWS account ({expected})"
         )
-    # Terraform changes $LATEST, not green. Target the next release only
-    # for first provisioning or explicit recovery after an SSM rollback.
     function = f"aiws-{environment}-siwc"
+    expected_table = f"aiws-{environment}-oauth"
+    if legacy_version is not None:
+        # Terraform retires the shared SSM permission and the $LATEST prefix
+        # together. A published version alone cannot tell us it was retired.
+        latest = configuration(function, "$LATEST")
+        if latest != {"prefix": function, "table": expected_table}:
+            raise SystemExit("Expected OAuth with legacy_ssm enabled on $LATEST")
+        target = configuration(function, legacy_version)
+        if target != {"prefix": function, "table": None}:
+            raise SystemExit(
+                "Expected an SSM-only rollback version for this environment"
+            )
+        return None
+
+    # Target the next release only for first provisioning or explicit recovery.
     qualifier = "$LATEST"
     if not candidate and "green" in query(
         "lambda",
@@ -44,19 +70,11 @@ def destination(environment, *, candidate):
         expression="Aliases[].Name",
     ):
         qualifier = "green"
-    config = query(
-        "lambda",
-        "get-function-configuration",
-        "--function-name",
-        function,
-        "--qualifier",
-        qualifier,
-        expression="{table:Environment.Variables.AIWS_SIWC_OAUTH_TABLE,prefix:Environment.Variables.AIWS_SIWC_PARAMETER_PREFIX}",
-    )
+    config = configuration(function, qualifier)
     table = config["table"]
     if not candidate and table is None and config["prefix"] == function:
         return None
-    if table != f"aiws-{environment}-oauth":
+    if table != expected_table:
         raise SystemExit(
             "Unexpected SIWC credential destination; check the deployed configuration"
         )
@@ -88,14 +106,7 @@ def token(credentials, name):
     return value
 
 
-def register(table, prior, credentials, access, *, issued_at=None):
-    client = credentials.get("client_id")
-    if (
-        not isinstance(client, str)
-        or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", client)
-        or client == "dynamic_agent_client"
-    ):
-        raise SystemExit("Expected the issued OAuth client ID")
+def access_lifetime(credentials):
     lifetime = credentials.get("expires_in")
     kind = credentials.get("token_type")
     if (
@@ -105,6 +116,18 @@ def register(table, prior, credentials, access, *, issued_at=None):
         or kind.lower() != "bearer"
     ):
         raise SystemExit("Missing or invalid access token lifetime or type")
+    return lifetime
+
+
+def register(table, prior, credentials, access, *, issued_at=None):
+    client = credentials.get("client_id")
+    if (
+        not isinstance(client, str)
+        or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", client)
+        or client == "dynamic_agent_client"
+    ):
+        raise SystemExit("Expected the issued OAuth client ID")
+    lifetime = access_lifetime(credentials)
     expires = (int(time.time()) if issued_at is None else issued_at) + lifetime
     item = {
         "id": {"S": "active"},
@@ -154,10 +177,17 @@ def register(table, prior, credentials, access, *, issued_at=None):
     )
 
 
-def login(environment="dev", *, candidate=False):
+def login(environment="dev", *, candidate=False, legacy_version=None):
+    if legacy_version is not None:
+        if candidate:
+            raise SystemExit("Choose either --candidate or --legacy-version")
+        try:
+            version(legacy_version)
+        except ValueError as error:
+            raise SystemExit(str(error)) from None
     if not os.environ.get("AIWS_SIWC_HOST_ID"):
         raise SystemExit("Set AIWS_SIWC_HOST_ID to this host's stable UUIDv4")
-    table = destination(environment, candidate=candidate)
+    table = destination(environment, candidate=candidate, legacy_version=legacy_version)
     prior = grant_metadata(table) if table is not None else None
     # Capture only stdout: the browser prompt and fallback URL go to stderr.
     raw = subprocess.check_output(
@@ -174,15 +204,23 @@ def login(environment="dev", *, candidate=False):
     if not isinstance(scope, str) or "chatgpt.tokens.use.direct" not in scope.split():
         raise SystemExit("ChatGPT plan usage was not granted")
     access = token(credentials, "access_token")
-    # Browser consent can take minutes. Recheck the account and serving store,
+    # Browser consent can take minutes. Recheck the account and target store,
     # but keep the original revision for the conditional write.
-    if destination(environment, candidate=candidate) != table:
+    if (
+        destination(environment, candidate=candidate, legacy_version=legacy_version)
+        != table
+    ):
         raise SystemExit("SIWC credential destination changed; restart sign-in")
     if table is not None:
         register(table, prior, credentials, access, issued_at=issued_at)
         return
 
-    # Legacy alias only: never copy a DynamoDB grant or its refresh token to SSM.
+    # Legacy versions only: never copy a DynamoDB grant or refresh token to SSM.
+    expires = None
+    if legacy_version is not None:
+        expires = issued_at + access_lifetime(credentials)
+        if expires <= time.time():
+            raise SystemExit("Access token already expired; restart sign-in")
     parameter = f"aiws-{environment}-siwc-access-token"
     result = subprocess.run(
         [
@@ -206,19 +244,32 @@ def login(environment="dev", *, candidate=False):
     print(
         f"Updated {parameter}. Legacy Lambda instances may retain the previous token."
     )
+    if expires is not None:
+        expiry = time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(expires))
+        print(f"Estimated access token expiry for version {legacy_version}: {expiry}.")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("environment", choices=ACCOUNTS, nargs="?", default="dev")
-    parser.add_argument(
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument(
         "--candidate",
         action="store_true",
         help="Recover the OAuth table configured on $LATEST, never the legacy SSM parameter",
     )
+    target.add_argument(
+        "--legacy-version",
+        metavar="N",
+        help="Prepare a fresh SSM access token before rolling back to version N",
+    )
     args = parser.parse_args()
     try:
-        login(args.environment, candidate=args.candidate)
+        login(
+            args.environment,
+            candidate=args.candidate,
+            legacy_version=args.legacy_version,
+        )
     except FileNotFoundError as error:
         raise SystemExit(f"Command not found: {error.filename}") from None
     except subprocess.CalledProcessError as error:

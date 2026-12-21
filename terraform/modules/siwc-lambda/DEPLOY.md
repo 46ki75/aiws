@@ -49,11 +49,29 @@ release again. This removes the role's SSM read permission immediately and omits
 `AIWS_SIWC_PARAMETER_PREFIX` from the new version. It does not delete the old
 parameter. Have an administrator retire it separately after the rollback window.
 
+### Roll back to an SSM-only version
+
 Rolling back code does not roll back credentials. Prefer a version that supports
-DynamoDB. Only revert to an SSM-only version if `legacy_ssm = true` is applied
-and the old parameter is usable. Once the legacy version is `green`, sign-in
-targets SSM again. Never copy a rotating grant back to SSM or restore a previous
-refresh token.
+DynamoDB. If you need an earlier SSM-only version:
+
+1. Confirm `legacy_ssm = true` is applied and the execution role still has
+   `ssm:GetParameters`. Do not overlap sign-in with a deployment.
+2. **Before** starting the rollback, [sign in](#sign-in-with-chatgpt) with
+   `mise run --silent siwc:login stg --legacy-version 3`, substituting the
+   environment and exact rollback version. This checks the account, `$LATEST`
+   and the numbered version before and after consent. It writes only the fresh
+   access token to SSM, without reading DynamoDB or moving an alias.
+3. Check the reported parameter name and estimated UTC expiry. Allow time for
+   approval and cutover; repeat sign-in first if there is not enough time.
+   [Roll back](#deploy-or-roll-back) to that same version and verify authenticated
+   inference. The smoke test does not verify issuer acceptance. Warm legacy
+   instances may still use a cached token; if that is unacceptable, use an
+   OAuth-capable version instead.
+
+Once the legacy version is `green`, ordinary sign-in targets SSM again. Never
+copy a rotating grant to SSM or restore a previous refresh token.
+
+### Return to OAuth after an SSM rollback
 
 If `green` is SSM-only and the OAuth grant is incomplete, revoked, blocked, or
 has an unresolved claim, a new OAuth version cannot pass release checks. If a
@@ -62,7 +80,7 @@ refresh is running, let it finish first. After Terraform configures `$LATEST` an
 (substitute the target environment). This explicitly replaces the grant in the
 expected OAuth table configured on `$LATEST`; it never writes to SSM or moves
 an alias. The table is shared by all OAuth-enabled versions. Then release and
-verify `green`. Do not overlap sign-in with a deployment.
+verify `green`.
 
 ## Upgrade from two client credentials
 
@@ -129,10 +147,12 @@ this host has no ID yet, run `python -m uuid` once and reuse that UUIDv4. The ta
 does not load `.env`.
 
 Use AWS CLI v2 with a target-account administrator profile, not the Terraform or
-release role. The task checks the STS account and needs `lambda:ListAliases` and
-`lambda:GetFunctionConfiguration` on the function, plus `dynamodb:GetItem` and
+release role. Do not overlap sign-in with a deployment. The task checks the STS
+account and needs `lambda:GetFunctionConfiguration` plus `lambda:ListAliases`
+for automatic target selection. OAuth sign-in requires `dynamodb:GetItem` and
 `dynamodb:PutItem` on the `active` key of `aiws-<environment>-oauth` in
-`ap-northeast-1`. Only an SSM-only deployment needs `ssm:PutParameter` instead.
+`ap-northeast-1`. Signing in to an SSM-only version, including [rollback
+preparation](#roll-back-to-an-ssm-only-version), needs `ssm:PutParameter` instead.
 
 ```sh
 mise run --silent siwc:login stg  # dev, stg, or prod
@@ -432,7 +452,8 @@ In GitHub, run **Actions → Release SIWC → Run workflow** on `main`, select
   dependency lock before building the ZIP. Publishing requires approval.
   Run `mise run --silent siwc:check` to repeat these checks locally. Terraform
   checks stay in [CI](../../../.github/workflows/ci.yml), not the release build.
-- **rollback** skips the build. Enter the previous green version number from the
+- **rollback** skips the build. [Prepare SSM first](#roll-back-to-an-ssm-only-version)
+  if the target is SSM-only. Enter the previous green version number from the
   deployment summary in `rollback_version`. The first release has no rollback target.
 
 ### Verify the release
@@ -444,7 +465,7 @@ streamed `401` authentication error. OAuth-enabled candidates recheck storage on
 pending refresh, blocked grant or OAuth item without a usable refresh token.
 If a refresh is still running, retry the release once it finishes. For an
 interrupted refresh, [sign in again](#sign-in-with-chatgpt) or use
-[candidate recovery after an SSM rollback](#migrate-from-an-ssm-access-token).
+[candidate recovery after an SSM rollback](#return-to-oauth-after-an-ssm-rollback).
 The test bypasses API Gateway and does not perform inference or verify issuer
 acceptance of the upstream token. If the test fails, `green` stays
 unchanged or absent. Otherwise the [release script](../../../scripts/release_siwc.py)
