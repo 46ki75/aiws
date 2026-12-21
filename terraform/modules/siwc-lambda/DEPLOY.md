@@ -138,9 +138,9 @@ AWS provider 6.75.0 can display the key when removing its usage plan association
 ```sh
 environment=stg  # dev, stg, or prod
 api=$(terraform -chdir="terraform/environments/$environment" output -json proxy_api)
-AIWS_GATEWAY_KEY=$(aws apigateway get-api-key --region ap-northeast-1 \
+AIWS_API_KEY=$(aws apigateway get-api-key --region ap-northeast-1 \
   --api-key "$(jq -er .api_key_ids.pi <<<"$api")" --include-value --query value --output text)
-export AIWS_GATEWAY_KEY
+export AIWS_API_KEY
 ```
 
 Use a separate key per client. To rotate one, add a new client name, apply,
@@ -207,7 +207,7 @@ test with a JSON array to reach request validation without starting inference:
 ```sh
 url=$(terraform -chdir="$root" output -json proxy_api | jq -er .invoke_url)
 curl -i --json '[]' "$url/siwc/api-key/v1/responses"
-printf 'X-API-Key: %s\n' "$AIWS_GATEWAY_KEY" | curl -i -H @- --json '[]' "$url/siwc/api-key/v1/responses"
+printf 'X-API-Key: %s\n' "$AIWS_API_KEY" | curl -i -H @- --json '[]' "$url/siwc/api-key/v1/responses"
 curl -i --json '[]' "$url/siwc/jwt/v1/responses"
 curl -i -H 'Authorization: Bearer invalid' --json '[]' "$url/siwc/jwt/v1/responses"
 printf 'Authorization: Bearer %s\n' "$jwt" | curl -i -H @- --json '[]' "$url/siwc/jwt/v1/responses"
@@ -225,13 +225,27 @@ the GitHub workflow rejects them.
 
 ## Configure Pi
 
-The [example models.json](../../../examples/pi/models.json) uses dev's `/siwc/jwt`.
-For staging or production, change both the base URL and JWT audience to use
-the [matching domain](../../../bootstrap/DEPLOY.md) and select that account's JWT profile.
-[Request a fresh JWT](../account-baseline/DEPLOY.md#request-a-proxy-jwt), then
-run from the repository root with the raw token, not a usage-plan key. Select
-the provider explicitly: with `AWS_PROFILE` set, Pi can otherwise choose Amazon
-Bedrock instead of the proxy.
+The [example models.json](../../../examples/pi/models.json) includes two dev providers.
+Run from the repository root and select the provider explicitly so Pi doesn't
+choose Amazon Bedrock when `AWS_PROFILE` is set. For staging or production,
+change the selected provider's `baseUrl` to the [matching domain](../../../bootstrap/DEPLOY.md),
+keep its path, and use credentials from that account.
+
+### API key
+
+[Export the Pi gateway key](#client-keys-and-usage) as `AIWS_API_KEY` (use
+`environment=dev` for the example). Pi sends it as `X-API-Key` to
+`/siwc/api-key/v1/messages` without a Bearer header.
+
+```sh
+PI_CODING_AGENT_DIR=examples/pi \
+  pi --model aiws-dev-siwc-api-key/gpt-6.3-astra -p Hi
+```
+
+### JWT
+
+[Request a fresh JWT](../account-baseline/DEPLOY.md#request-a-proxy-jwt) with
+the proxy origin as its audience. Pass the raw token without the `Bearer` prefix:
 
 ```sh
 AIWS_GATEWAY_KEY="$jwt" PI_CODING_AGENT_DIR=examples/pi \
@@ -239,11 +253,8 @@ AIWS_GATEWAY_KEY="$jwt" PI_CODING_AGENT_DIR=examples/pi \
 unset jwt
 ```
 
-Pi's Anthropic Messages client appends `/v1/messages` and sends `apiKey` as
-`X-API-Key`. The example uses a placeholder there and sends the JWT only as
-`Authorization: Bearer …`. For API-key access instead, change the prefix to
-`/siwc/api-key`, remove `headers`, set `apiKey` to `$AIWS_GATEWAY_KEY`, and
-[export the gateway key](#client-keys-and-usage).
+The JWT provider sends `Authorization: Bearer …` to `/siwc/jwt/v1/messages`.
+It sets `apiKey` to `unused` so Pi never sends the JWT as `X-API-Key`.
 
 For longer sessions, merge the `aiws-dev-siwc` provider into `~/.pi/agent/models.json`.
 To get a fresh JWT per request, replace the following fields and use your
