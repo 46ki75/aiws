@@ -59,17 +59,25 @@ role_arn = arn:aws:iam::741297776677:role/aiws-dev-jwt
 region = ap-northeast-1
 ```
 
-Sign in to the source profile. Verify the caller ARN contains
-`assumed-role/aiws-dev-jwt/`, then use regional STS with `jwt_role.audience`.
-The role permits only RS256 tokens for that audience, valid for at most five
-minutes. Use a private shell with tracing disabled and unset `jwt` after use.
+Sign in to the source SSO profile. From the repository root, pass the **JWT
+role profile** to the [POSIX shell](../../../scripts/issue_jwt.sh) or
+[PowerShell](../../../scripts/issue_jwt.ps1) script. Both use AWS CLI v2 to
+verify the caller's account and role, select the matching dev, stg, or prod
+proxy audience, and request a five-minute RS256 JWT from regional STS.
+
+Capture the raw token (no `Bearer` prefix) in a private shell with tracing and
+transcription disabled. Do not run the command uncaptured or save it to a file.
 
 ```sh
-aws sts get-caller-identity --profile aiws-dev-jwt --query Arn --output text
-jwt=$(aws sts get-web-identity-token --profile aiws-dev-jwt --region ap-northeast-1 \
-  --audience https://dev-aiws.ikuma.cloud --signing-algorithm RS256 \
-  --duration-seconds 300 --query WebIdentityToken --output text)
+jwt=$(sh scripts/issue_jwt.sh aiws-dev-jwt)
 ```
+
+```powershell
+$jwt = ./scripts/issue_jwt.ps1 aiws-dev-jwt
+```
+
+Use `unset jwt` or `Remove-Variable jwt` after use. For Pi, see the
+[JWT provider example](../siwc-lambda/DEPLOY.md#jwt).
 
 The [token subject](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_outbound_token_claims.html)
 is the IAM role ARN, not the SSO user or session ARN. Each environment's
