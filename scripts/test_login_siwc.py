@@ -96,7 +96,11 @@ class LoginTest(unittest.TestCase):
             b'{"table":"aiws-dev-oauth"}',
             b'{"revision":null}',
         ]
-        self.read.side_effect = [*self.legacy, json.dumps(self.credentials).encode()]
+        self.read.side_effect = [
+            *self.legacy,
+            json.dumps(self.credentials).encode(),
+            *self.legacy,
+        ]
 
     def test_rotating_login_is_a_single_conditional_write_without_secret_arguments(
         self,
@@ -107,6 +111,7 @@ class LoginTest(unittest.TestCase):
             b'{"table":"aiws-dev-oauth"}',
             b'{"revision":"prior"}',
             json.dumps(self.credentials).encode(),
+            *self.rotating[:3],
         ]
         login()
         self.write.assert_called_once()
@@ -157,11 +162,11 @@ class LoginTest(unittest.TestCase):
                 self.write.assert_not_called()
 
                 config = {"prefix": f"aiws-{target}-siwc", "table": None}
+                destination = [account, b"[]", json.dumps(config).encode()]
                 self.read.side_effect = [
-                    account,
-                    b"[]",
-                    json.dumps(config).encode(),
+                    *destination,
                     json.dumps(self.credentials).encode(),
+                    *destination,
                 ]
                 login(target)
                 self.write.assert_called_once()
@@ -216,6 +221,7 @@ class LoginTest(unittest.TestCase):
             b"[]",
             *self.rotating[2:],
             json.dumps(self.credentials).encode(),
+            *self.rotating[:3],
         ]
         login()
         self.assertIn("$LATEST", self.read.call_args_list[2].args[0])
@@ -230,6 +236,22 @@ class LoginTest(unittest.TestCase):
         self.assertEqual(
             int(item["expires_at"]["N"]) - int(item["refresh_at"]["N"]), 60
         )
+
+    def test_changed_destination_during_browser_login_stops_before_writing(self):
+        for before, after in [
+            (self.legacy, self.rotating[:3]),
+            (self.rotating, self.legacy),
+            (self.rotating, [b"722285836028"]),
+        ]:
+            with self.subTest(before=before, after=after):
+                self.read.side_effect = [
+                    *before,
+                    json.dumps(self.credentials).encode(),
+                    *after,
+                ]
+                with self.assertRaises(SystemExit):
+                    login()
+                self.write.assert_not_called()
 
     def test_wrong_destination_stops_before_browser_login(self):
         self.read.side_effect = [*self.rotating[:2], b'{"table":"aiws-prod-oauth"}']
@@ -254,6 +276,7 @@ class LoginTest(unittest.TestCase):
                 self.read.side_effect = [
                     *self.rotating,
                     json.dumps(self.credentials | change).encode(),
+                    *self.rotating[:3],
                 ]
                 with self.assertRaises(SystemExit) as error:
                     login()
@@ -263,7 +286,11 @@ class LoginTest(unittest.TestCase):
                 self.write.assert_not_called()
 
     def test_rejected_conditional_write_does_not_fall_back_to_ssm_or_leak_tokens(self):
-        self.read.side_effect = [*self.rotating, json.dumps(self.credentials).encode()]
+        self.read.side_effect = [
+            *self.rotating,
+            json.dumps(self.credentials).encode(),
+            *self.rotating[:3],
+        ]
         self.write.return_value.returncode = 1
         self.write.return_value.stderr = b"synthetic-refresh"
         with self.assertRaisesRegex(SystemExit, "concurrent rotation") as error:

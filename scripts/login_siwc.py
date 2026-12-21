@@ -24,6 +24,14 @@ def query(*args, expression):
 
 
 def destination(environment):
+    expected = ACCOUNTS[environment]
+    account = subprocess.check_output(
+        [*AWS, "sts", "get-caller-identity", "--query", "Account", "--output", "text"]
+    )
+    if account.strip() != expected.encode():
+        raise SystemExit(
+            f"Select credentials for the {environment} AWS account ({expected})"
+        )
     # A Terraform apply changes $LATEST, not the version serving requests. Only
     # select $LATEST for first provisioning, when there is no live alias yet.
     function = f"aiws-{environment}-siwc"
@@ -45,11 +53,15 @@ def destination(environment):
     )
     table = config["table"]
     if table is None and config["prefix"] == function:
-        return None, None
+        return None
     if table != f"aiws-{environment}-oauth":
         raise SystemExit(
             "Unexpected SIWC credential destination; check the deployed configuration"
         )
+    return table
+
+
+def revision(table):
     # Read only the revision, never either token. If a refresh or another login
     # wins during browser sign-in, don't overwrite that newer grant.
     item = query(
@@ -64,7 +76,7 @@ def destination(environment):
         "revision",
         expression="{revision:Item.revision.S}",
     )
-    return table, item["revision"]
+    return item["revision"]
 
 
 def token(credentials, name):
@@ -74,7 +86,7 @@ def token(credentials, name):
     return value
 
 
-def register(table, prior, credentials, access):
+def register(table, prior, credentials, access, *, issued_at=None):
     client = credentials.get("client_id")
     if (
         not isinstance(client, str)
@@ -91,7 +103,7 @@ def register(table, prior, credentials, access):
         or kind.lower() != "bearer"
     ):
         raise SystemExit("Missing or invalid access token lifetime or type")
-    expires = int(time.time()) + lifetime
+    expires = (int(time.time()) if issued_at is None else issued_at) + lifetime
     item = {
         "id": {"S": "active"},
         "revision": {"S": str(uuid.uuid4())},
@@ -135,21 +147,15 @@ def register(table, prior, credentials, access):
 
 
 def login(environment="dev"):
-    expected = ACCOUNTS[environment]
     if not os.environ.get("AIWS_SIWC_HOST_ID"):
         raise SystemExit("Set AIWS_SIWC_HOST_ID to this host's stable UUIDv4")
-    account = subprocess.check_output(
-        [*AWS, "sts", "get-caller-identity", "--query", "Account", "--output", "text"]
-    )
-    if account.strip() != expected.encode():
-        raise SystemExit(
-            f"Select credentials for the {environment} AWS account ({expected})"
-        )
-    table, prior = destination(environment)
+    table = destination(environment)
+    prior = revision(table) if table is not None else None
     # Capture only stdout: the browser prompt and fallback URL go to stderr.
     raw = subprocess.check_output(
         ["cargo", "run", "--locked", "--quiet", "-p", "aiws-siwc", "--", "login"]
     )
+    issued_at = int(time.time())
     try:
         credentials = json.loads(raw)
     except ValueError:
@@ -160,8 +166,12 @@ def login(environment="dev"):
     if not isinstance(scope, str) or "chatgpt.tokens.use.direct" not in scope.split():
         raise SystemExit("ChatGPT plan usage was not granted")
     access = token(credentials, "access_token")
+    # Browser consent can take minutes. Recheck the account and serving store,
+    # but keep the original revision for the conditional write.
+    if destination(environment) != table:
+        raise SystemExit("SIWC credential destination changed; restart sign-in")
     if table is not None:
-        register(table, prior, credentials, access)
+        register(table, prior, credentials, access, issued_at=issued_at)
         return
 
     # Legacy alias only: never copy a DynamoDB grant or its refresh token to SSM.
