@@ -80,13 +80,7 @@ impl Authorization {
         let mut session = Session::new(store, http, endpoint);
         if let Some(grant) = initial {
             session.reload_at = Some(Instant::now() + RECHECK);
-            session.access = match grant {
-                Grant::Manual(token) => Some(CachedAccess::manual(&token)?),
-                Grant::Active(_, Some(access)) => access
-                    .cached()
-                    .map_err(|_| anyhow::anyhow!("Invalid stored access credential"))?,
-                _ => None,
-            };
+            session.access = grant.initial_access()?;
         }
         Ok(Self(Mode::Refresh(Arc::new(Mutex::new(session)))))
     }
@@ -121,6 +115,20 @@ impl Authorization {
                 }
                 receive.await.map_err(|_| Failure::Unavailable)?
             }
+        }
+    }
+
+    pub(super) async fn ready(&self) -> bool {
+        let Mode::Refresh(session) = &self.0 else {
+            return true;
+        };
+        let session = session.lock().await;
+        if session.closed || session.pending.is_some() {
+            return false;
+        }
+        match session.store.load().await {
+            Ok(Grant::Busy | Grant::Revoked) | Err(_) => false,
+            Ok(grant) => grant.initial_access().is_ok(),
         }
     }
 
@@ -369,10 +377,15 @@ impl Session {
         let (update, result) = match self.exchange(&attempt.client_id, refresh_token).await {
             Ok(response) => {
                 self.access = None;
-                let access = response
-                    .access
-                    .ok_or(Failure::Unavailable)
-                    .and_then(|value| value.validate(started, issued_at));
+                // Explicitly denied scope trumps even malformed access fields.
+                let access = if response.scope_denied {
+                    Err(Failure::MissingPlanPermission)
+                } else {
+                    response
+                        .access
+                        .ok_or(Failure::Unavailable)
+                        .and_then(|value| value.validate(started, issued_at))
+                };
                 match access {
                     Ok((cached, shared)) => {
                         self.access = Some(cached);
@@ -508,6 +521,18 @@ fn unix_time() -> u64 {
         .as_secs()
 }
 
+impl Grant {
+    fn initial_access(self) -> Result<Option<CachedAccess>> {
+        match self {
+            Self::Manual(token) => Ok(Some(CachedAccess::manual(&token)?)),
+            Self::Active(_, Some(access)) => access
+                .cached()
+                .map_err(|_| anyhow::anyhow!("Invalid stored access credential")),
+            _ => Ok(None),
+        }
+    }
+}
+
 impl Access {
     fn cached(&self) -> Result<Option<CachedAccess>, Failure> {
         let started = Instant::now();
@@ -553,9 +578,20 @@ impl CachedAccess {
 #[derive(Deserialize)]
 struct RefreshResponse {
     refresh_token: String,
+    // Only omission means unchanged scope. Invalid or explicitly narrower
+    // scope must block the replacement even if access metadata is malformed.
+    #[serde(default, rename = "scope", deserialize_with = "scope_denied")]
+    scope_denied: bool,
     // A successful rotation must survive malformed or missing access fields.
     #[serde(flatten)]
     access: Option<IssuedAccess>,
+}
+
+fn scope_denied<'de, D: serde::Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
+    let scope = serde_json::Value::deserialize(input)?;
+    Ok(!scope
+        .as_str()
+        .is_some_and(|scope| scope.split_ascii_whitespace().any(|s| s == PLAN_SCOPE)))
 }
 
 #[derive(Deserialize)]
@@ -563,18 +599,10 @@ struct IssuedAccess {
     access_token: String,
     expires_in: u64,
     token_type: String,
-    scope: Option<String>,
 }
 
 impl IssuedAccess {
     fn validate(self, started: Instant, issued_at: u64) -> Result<(CachedAccess, Access), Failure> {
-        if self.scope.as_ref().is_some_and(|scope| {
-            !scope
-                .split_ascii_whitespace()
-                .any(|scope| scope == PLAN_SCOPE)
-        }) {
-            return Err(Failure::MissingPlanPermission);
-        }
         if self.expires_in == 0 || !self.token_type.eq_ignore_ascii_case("bearer") {
             return Err(Failure::Unavailable);
         }

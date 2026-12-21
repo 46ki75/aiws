@@ -52,8 +52,9 @@ and the old parameter is usable. Once the legacy version is `green`, sign-in
 targets SSM again. Never copy a rotating grant back to SSM or restore a previous
 refresh token.
 
-If `green` is SSM-only and the OAuth grant is revoked or blocked, a new OAuth
-version cannot pass startup checks. After Terraform configures `$LATEST` and
+If `green` is SSM-only and the OAuth grant is revoked, blocked, or has an
+unresolved claim, a new OAuth version cannot pass release checks. If a refresh
+is running, let it finish first. After Terraform configures `$LATEST` and
 **before** the next release, run `mise run --silent siwc:login stg --candidate`
 (substitute the target environment). This explicitly replaces the grant in the
 expected OAuth table configured on `$LATEST`; it never writes to SSM or moves
@@ -434,8 +435,13 @@ In GitHub, run **Actions → Release SIWC → Run workflow** on `main`, select
 
 Local and GitHub releases create or move `blue` first and invoke it with a REST event
 that lacks a gateway key ID. The test checks the executed version and a
-streamed `401` authentication error. It bypasses API Gateway and does not
-perform inference or verify the upstream token. If the test fails, `green` stays
+streamed `401` authentication error. OAuth-enabled candidates recheck storage on
+`blue` without exchanging a token. A pending refresh or failed read returns `503`
+instead of passing the probe. If a refresh is still running, retry the release
+once it finishes. For an interrupted refresh, [sign in again](#sign-in-with-chatgpt)
+or use [candidate recovery after an SSM rollback](#migrate-from-an-ssm-access-token).
+The test bypasses API Gateway and does not perform inference or verify issuer
+acceptance of the upstream token. If the test fails, `green` stays
 unchanged or absent. Otherwise the [release script](../../../scripts/release_siwc.py)
 records the previous `green` version, if any, then creates the alias or
 [updates it conditionally](https://docs.aws.amazon.com/lambda/latest/api/API_UpdateAlias.html).

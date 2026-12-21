@@ -148,6 +148,12 @@ impl InferenceProxy {
         self.router.clone()
     }
 
+    /// Recheck credential storage for a release probe without using a refresh
+    /// token or performing inference. This does not verify issuer acceptance.
+    pub async fn credentials_ready(&self) -> bool {
+        self.authorization.ready().await
+    }
+
     /// Lets an in-flight token rotation finish before the host runtime stops.
     pub async fn close(&self) -> Result<()> {
         self.authorization.close().await

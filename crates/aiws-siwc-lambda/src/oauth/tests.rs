@@ -65,6 +65,43 @@ async fn only_an_absent_grant_may_load_the_legacy_parameter() -> Result<()> {
 }
 
 #[tokio::test]
+async fn blue_requires_an_unclaimed_grant_without_blocking_green_cold_starts() -> Result<()> {
+    use crate::gateway::{invoke, tests::rest_event};
+    use lambda_http::{LambdaEvent, StreamAdapter, service_fn, tower::ServiceExt};
+    use std::sync::Arc;
+
+    let busy = || Json(json!({"Item":{"claim_id":{"S":"pending"}}})).into_response();
+    let mut aws = Aws::start(vec![
+        busy(),
+        busy(),
+        Json(json!({"Item":{"client_id":{"S":"client"},"revision":{"S":"recovered"}}}))
+            .into_response(),
+        StatusCode::FORBIDDEN.into_response(),
+    ])
+    .await?;
+    let proxy = Arc::new(aiws_siwc::InferenceProxy::for_gateway_store(aws.credentials()).await?);
+    for (alias, status) in [
+        ("green", StatusCode::UNAUTHORIZED),
+        ("blue", StatusCode::SERVICE_UNAVAILABLE),
+        ("blue", StatusCode::UNAUTHORIZED),
+        ("blue", StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let service = service_fn(|request| invoke(proxy.clone(), request, None));
+        let request = rest_event("/siwc/api-key/v1/responses", None, None, json!(null))?;
+        let mut event = LambdaEvent::new(request, Default::default());
+        event.context.invoked_function_arn =
+            format!("arn:aws:lambda:us-east-1:123456789012:function:test:{alias}");
+        let response = StreamAdapter::from(service).oneshot(event).await?;
+        assert_eq!(response.metadata_prelude.status_code, status);
+    }
+    for _ in 0..4 {
+        aws.request("DynamoDB_20120810.GetItem")?;
+    }
+    assert!(aws.calls.is_empty());
+    Ok(())
+}
+
+#[tokio::test]
 async fn claims_pin_the_observed_registration_and_revision() -> Result<()> {
     let mut aws = Aws::start(vec![
         Json(json!({"Item":{"client_id":{"S":"client_1"},"revision":{"S":"before"},"access_token":{"S":"old"},"refresh_at":{"N":"11"},"expires_at":{"N":"12"}}})).into_response(),

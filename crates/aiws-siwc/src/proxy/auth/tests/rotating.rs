@@ -308,6 +308,25 @@ async fn generic_gateway_and_timeout_errors_cannot_release_a_claim() -> Result<(
 }
 
 #[tokio::test]
+async fn explicit_scope_denial_survives_malformed_access_metadata() -> Result<()> {
+    let store = Shared::default();
+    store.replace(INITIAL, None).await;
+    let mut denied = Step::success(INITIAL, "unusable", "replacement");
+    denied.body["scope"] = json!("openid");
+    denied.body["expires_in"] = json!(null);
+    let endpoint = MockEndpoint::start(CLIENT, [denied]).await?;
+    let owner = store.worker(&endpoint).await?;
+    let other = store.worker(&endpoint).await?;
+    assert_eq!(
+        owner.header(None).await,
+        Err(Failure::MissingPlanPermission)
+    );
+    assert_eq!(store.0.lock().await.refresh, "replacement");
+    assert_eq!(other.header(None).await, Err(Failure::Reauthorize));
+    Ok(())
+}
+
+#[tokio::test]
 async fn rejected_registrations_require_a_new_login_across_workers() -> Result<()> {
     let mut denied = Step::success(INITIAL, "unusable", "replacement");
     denied.body["scope"] = json!("openid");
