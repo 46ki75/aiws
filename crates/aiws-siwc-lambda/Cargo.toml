@@ -25,6 +25,7 @@ tracing-subscriber = { workspace = true, features = ["json"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 tempfile.workspace = true
+tokio = { workspace = true, features = ["io-util", "net", "time"] }
 
 [lints]
 workspace = true
