@@ -1,8 +1,8 @@
 {
   "$schema": "https://pi.dev/schemas/models.schema.json",
   "providers": {
-    "aiws-dev-siwc": {
-      "baseUrl": "https://dev-aiws.ikuma.cloud/siwc/jwt",
+    "aiws": {
+      "baseUrl": "https://aiws.ikuma.cloud/siwc/jwt",
       "api": "anthropic-messages",
       "apiKey": "unused",
       "headers": {
@@ -10,8 +10,8 @@
       },
       "compat": {
         "forceAdaptiveThinking": true,
-        "supportsTemperature": false,
-        "supportsMessageThreads": false
+        "supportsTemperature": true,
+        "supportsMessageThreads": true
       },
       "models": [
         {
@@ -33,14 +33,14 @@
         }
       ]
     },
-    "aiws-dev-siwc-api-key": {
-      "baseUrl": "https://dev-aiws.ikuma.cloud/siwc/api-key",
+    "aiws-api-key": {
+      "baseUrl": "https://aiws.ikuma.cloud/siwc/api-key",
       "api": "anthropic-messages",
       "apiKey": "$AIWS_API_KEY",
       "compat": {
         "forceAdaptiveThinking": true,
-        "supportsTemperature": false,
-        "supportsMessageThreads": false
+        "supportsTemperature": true,
+        "supportsMessageThreads": true
       },
       "models": [
         {
