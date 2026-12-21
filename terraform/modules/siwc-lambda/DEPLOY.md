@@ -326,13 +326,25 @@ PI_CODING_AGENT_DIR=examples/pi \
 
 ### JWT
 
-[Request a fresh JWT](../account-baseline/DEPLOY.md#request-a-proxy-jwt) with
-the proxy origin as its audience. Pass the raw token without the `Bearer` prefix:
+[Configure a JWT role profile](../account-baseline/DEPLOY.md#request-a-proxy-jwt)
+for the provider's environment. These examples set the raw token and Pi
+configuration directory in a child shell without changing your session:
 
 ```sh
-AIWS_GATEWAY_KEY="$jwt" PI_CODING_AGENT_DIR=examples/pi \
+(
+  AIWS_GATEWAY_KEY=$(sh scripts/issue_jwt.sh aiws-dev-jwt) || exit 1
+  export AIWS_GATEWAY_KEY PI_CODING_AGENT_DIR=examples/pi
   pi --model aiws-dev-siwc/gpt-6.3-astra -p Hi
-unset jwt
+)
+```
+
+```powershell
+pwsh -NoProfile -Command {
+    $ErrorActionPreference = 'Stop'
+    $env:AIWS_GATEWAY_KEY = ./scripts/issue_jwt.ps1 aiws-dev-jwt
+    $env:PI_CODING_AGENT_DIR = 'examples/pi'
+    pi --model aiws-dev-siwc/gpt-6.3-astra -p Hi
+}
 ```
 
 The JWT provider sends `Authorization: Bearer …` to `/siwc/jwt/v1/messages`.
