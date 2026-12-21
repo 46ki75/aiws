@@ -1,11 +1,12 @@
 //! Redis-backed claims and credential updates for one OAuth registration.
 
 use anyhow::{Context, Result, bail, ensure};
+use futures_util::future::BoxFuture;
 use redis::{Cmd, FromRedisValue};
 use uuid::Uuid;
 
 use super::super::redis_store::{self, query};
-use crate::REGISTRATION_CLIENT;
+use super::oauth::{Attempt, Claim, Grant, OAuthStore, Update, validate_client};
 
 const ACTIVE_CLIENT: &str = "aiws-siwc:oauth:active-client";
 const SEED: &str = r"
@@ -30,7 +31,11 @@ return {'acquired', token}
 const FINISH: &str = r"
 if redis.call('HGET', KEYS[1], 'last_commit') == ARGV[1] then return 1 end
 if redis.call('HGET', KEYS[1], 'claim') ~= ARGV[1] then return 0 end
-if ARGV[2] == 'replace' then
+if ARGV[2] == 'block' then
+    -- Keep the existing tombstone format so even older workers cannot claim it.
+    local token = ARGV[3] ~= '' and ARGV[3] or redis.call('HGET', KEYS[1], 'refresh_token')
+    redis.call('HSET', KEYS[1], 'blocked_refresh_token', token, 'refresh_token', '', 'claim', '', 'last_commit', ARGV[1])
+elseif ARGV[2] == 'replace' then
     redis.call('HSET', KEYS[1], 'refresh_token', ARGV[3], 'claim', '', 'last_commit', ARGV[1])
 else
     redis.call('HSET', KEYS[1], 'claim', '', 'last_commit', ARGV[1])
@@ -51,22 +56,18 @@ pub(super) enum Seed {
     Revoked,
 }
 
-pub(super) struct Attempt {
-    pub(super) owner: Uuid,
-    version: String,
-}
+impl OAuthStore for Store {
+    fn load(&self) -> BoxFuture<'_, Result<Grant>> {
+        Box::pin(async move { Ok(Grant::Active(self.prepare_claim().await?, None)) })
+    }
 
-pub(super) enum Claim {
-    Acquired(String),
-    Busy,
-    Changed,
-    NoToken,
-}
+    fn claim<'a>(&'a self, attempt: &'a Attempt) -> BoxFuture<'a, Result<Claim>> {
+        Box::pin(self.claim(attempt))
+    }
 
-pub(super) enum Update {
-    Keep,
-    Rotate(String),
-    Revoke,
+    fn finish<'a>(&'a self, owner: Uuid, update: &'a Update) -> BoxFuture<'a, Result<bool>> {
+        Box::pin(self.finish(owner, update))
+    }
 }
 
 impl Store {
@@ -107,24 +108,12 @@ impl Store {
     }
 
     fn for_client(client: redis::Client, client_id: &str) -> Result<Self> {
-        ensure!(
-            !client_id.is_empty()
-                && client_id.len() <= 200
-                && client_id != REGISTRATION_CLIENT
-                && client_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)),
-            "Expected the issued OAuth client ID"
-        );
+        validate_client(client_id)?;
         Ok(Self {
             client,
             client_id: client_id.to_owned(),
             key: format!("aiws-siwc:oauth:session:{client_id}"),
         })
-    }
-
-    pub(super) fn client_id(&self) -> &str {
-        &self.client_id
     }
 
     async fn seed(&self, refresh_token: &str) -> Result<Seed> {
@@ -167,10 +156,7 @@ impl Store {
         let version: Option<String> = self
             .query(redis::cmd("HGET").arg(&self.key).arg("last_commit"))
             .await?;
-        Ok(Attempt {
-            owner: Uuid::new_v4(),
-            version: version.unwrap_or_default(),
-        })
+        Attempt::new(self.client_id.clone(), version.unwrap_or_default())
     }
 
     pub(super) async fn claim(&self, attempt: &Attempt) -> Result<Claim> {
@@ -203,7 +189,8 @@ impl Store {
     pub(super) async fn finish(&self, owner: Uuid, update: &Update) -> Result<bool> {
         let (operation, token) = match update {
             Update::Keep => ("keep", ""),
-            Update::Rotate(token) => ("replace", token.as_str()),
+            Update::Rotate(token, _) => ("replace", token.as_str()),
+            Update::RequireLogin(token) => ("block", token.as_deref().unwrap_or_default()),
             // Leave a tombstone so an old bootstrap value cannot recreate the grant.
             Update::Revoke => ("replace", ""),
         };

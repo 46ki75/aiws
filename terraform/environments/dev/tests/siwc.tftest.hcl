@@ -310,6 +310,8 @@ run "bootstrap" {
     permissions_boundary_arn       = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary"
     reserved_concurrent_executions = 20
     github_releases                = true
+    legacy_ssm                     = true
+    oauth_table                    = { name = "aiws-dev-oauth", arn = "arn:aws:dynamodb:ap-northeast-1:741297776677:table/aiws-dev-oauth" }
     history_table                  = { name = "aiws-dev-history", arn = "arn:aws:dynamodb:ap-northeast-1:741297776677:table/aiws-dev-history" }
     history_bucket                 = { name = "aiws-dev-history-741297776677", arn = "arn:aws:s3:::aiws-dev-history-741297776677" }
   }
@@ -345,16 +347,34 @@ run "bootstrap" {
     condition = (
       aws_lambda_function.siwc.environment[0].variables == tomap({
         AIWS_SIWC_PARAMETER_PREFIX = "aiws-dev-siwc"
+        AIWS_SIWC_OAUTH_TABLE      = "aiws-dev-oauth"
         AIWS_SIWC_HISTORY_TABLE    = "aiws-dev-history"
         AIWS_SIWC_HISTORY_BUCKET   = "aiws-dev-history-741297776677"
       }) &&
-      jsondecode(aws_iam_role_policy.parameters.policy).Statement == [{
+      length(jsondecode(aws_iam_role_policy.parameters.policy).Statement) == 2 &&
+      jsondecode(aws_iam_role_policy.parameters.policy).Statement[1] == {
         Effect   = "Allow"
         Action   = "ssm:GetParameters"
         Resource = "arn:aws:ssm:ap-northeast-1:741297776677:parameter/aiws-dev-siwc-access-token"
-      }]
+      }
     )
     error_message = "Pass only storage names and the parameter prefix. Scope SSM reads to the upstream dev access token."
+  }
+
+  assert {
+    condition = (
+      aws_iam_role_policy.parameters.role == aws_iam_role.execution.name &&
+      jsondecode(aws_iam_role_policy.parameters.policy).Statement[0] == {
+        Effect   = "Allow"
+        Action   = ["dynamodb:GetItem", "dynamodb:UpdateItem"]
+        Resource = "arn:aws:dynamodb:ap-northeast-1:741297776677:table/aiws-dev-oauth"
+        Condition = {
+          "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["active"] }
+          Null                        = { "dynamodb:LeadingKeys" = "false" }
+        }
+      }
+    )
+    error_message = "Only the execution role may read and rotate the environment's active OAuth grant."
   }
 
   assert {
@@ -442,8 +462,19 @@ run "protected_release" {
     environment              = "prod"
     permissions_boundary_arn = "arn:aws:iam::722285836028:policy/aiws-prod-siwc-boundary"
     github_releases          = true
+    oauth_table              = { name = "aiws-prod-oauth", arn = "arn:aws:dynamodb:ap-northeast-1:722285836028:table/aiws-prod-oauth" }
     history_table            = { name = "aiws-prod-history", arn = "arn:aws:dynamodb:ap-northeast-1:722285836028:table/aiws-prod-history" }
     history_bucket           = { name = "aiws-prod-history-722285836028", arn = "arn:aws:s3:::aiws-prod-history-722285836028" }
+  }
+
+  assert {
+    condition = (
+      !contains(keys(aws_lambda_function.siwc.environment[0].variables), "AIWS_SIWC_PARAMETER_PREFIX") &&
+      aws_lambda_function.siwc.environment[0].variables.AIWS_SIWC_OAUTH_TABLE == "aiws-prod-oauth" &&
+      length(jsondecode(aws_iam_role_policy.parameters.policy).Statement) == 1 &&
+      jsondecode(aws_iam_role_policy.parameters.policy).Statement[0].Resource == var.oauth_table.arn
+    )
+    error_message = "Without legacy migration, no SSM configuration or permission should remain."
   }
 
   assert {
@@ -467,6 +498,7 @@ run "shared_concurrency" {
     environment              = "dev"
     permissions_boundary_arn = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary"
     github_releases          = false
+    oauth_table              = { name = "aiws-dev-oauth", arn = "arn:aws:dynamodb:ap-northeast-1:741297776677:table/aiws-dev-oauth" }
     history_table            = { name = "aiws-dev-history", arn = "arn:aws:dynamodb:ap-northeast-1:741297776677:table/aiws-dev-history" }
     history_bucket           = { name = "aiws-dev-history-741297776677", arn = "arn:aws:s3:::aiws-dev-history-741297776677" }
   }

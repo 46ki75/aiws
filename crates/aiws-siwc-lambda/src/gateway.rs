@@ -40,6 +40,24 @@ fn jwt_principal(claims: &Value) -> Option<String> {
     Some(principal(&["jwt-token", subject, value(&claims["jti"])?]))
 }
 
+pub(super) async fn invoke(
+    proxy: Arc<aiws_siwc::InferenceProxy>,
+    request: Request,
+    history: Option<Arc<History>>,
+) -> Result<Response, Infallible> {
+    // Blue is reserved for release smoke tests. Use Lambda's invocation ARN,
+    // never a client header. A busy grant is normal on green but not evidence
+    // that the candidate can serve traffic after promotion.
+    if request
+        .lambda_context_ref()
+        .is_some_and(|context| context.invoked_function_arn.ends_with(":blue"))
+        && !proxy.credentials_ready().await
+    {
+        return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
+    }
+    handle(proxy.router(), request, history).await
+}
+
 pub(super) async fn handle(
     router: Router,
     mut request: Request,

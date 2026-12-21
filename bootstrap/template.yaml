@@ -136,6 +136,21 @@ Resources:
                 aws:PrincipalArn: !Sub
                   - 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-siwc-execution'
                   - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
+          - Sid: RotateUpstreamGrant
+            Effect: Allow
+            Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+            Resource: !Sub
+              - 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/aiws-${Environment}-oauth'
+              - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
+            Condition:
+              ArnEquals:
+                aws:PrincipalArn: !Sub
+                  - 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aiws-${Environment}-siwc-execution'
+                  - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
+              'ForAllValues:StringEquals':
+                dynamodb:LeadingKeys: [active]
+              'Null':
+                dynamodb:LeadingKeys: 'false'
           - Sid: UpdateThreadCursors
             Effect: Allow
             Action: dynamodb:UpdateItem
@@ -297,9 +312,21 @@ Resources:
               - !Sub
                 - 'arn:${AWS::Partition}:s3:::aiws-${Environment}-history-${AWS::AccountId}/*'
                 - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]
+          # Terraform manages table configuration, not tokens or thread data.
           - Sid: ManageTables
             Effect: Allow
-            Action: 'dynamodb:*'
+            Action:
+              - dynamodb:CreateTable
+              - dynamodb:DeleteTable
+              - dynamodb:DescribeTable
+              - dynamodb:UpdateTable
+              - dynamodb:DescribeContinuousBackups
+              - dynamodb:UpdateContinuousBackups
+              - dynamodb:DescribeTimeToLive
+              - dynamodb:UpdateTimeToLive
+              - dynamodb:ListTagsOfResource
+              - dynamodb:TagResource
+              - dynamodb:UntagResource
             Resource: !Sub
               - 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/aiws-${Environment}-*'
               - Environment: !FindInMap [Accounts, !Ref 'AWS::AccountId', Environment]

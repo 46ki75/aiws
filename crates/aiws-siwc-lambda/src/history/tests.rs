@@ -1,72 +1,26 @@
-use std::{collections::VecDeque, sync::Mutex};
-
-use aws_sdk_s3::config::{Credentials, Region, SharedCredentialsProvider};
-use axum::{
-    Json, Router,
-    body::{Bytes, to_bytes},
-    extract::Request,
-    http::{StatusCode, request::Parts},
-    response::{IntoResponse, Response},
-};
+use axum::{http::StatusCode, response::IntoResponse};
 use serde_json::{Value, json};
-use tokio::sync::mpsc::{self, UnboundedReceiver};
 
 use super::*;
-
-struct Aws {
-    history: Arc<History>,
-    calls: UnboundedReceiver<(Parts, Bytes)>,
-}
+use crate::aws_test::{Aws, ok, rejected};
 
 impl Aws {
-    async fn start(responses: Vec<Response>) -> Result<Self> {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-        let config = aws_config::SdkConfig::builder()
-            .behavior_version(aws_config::BehaviorVersion::latest())
-            .region(Region::new("ap-northeast-1"))
-            .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
-                "test", "test", None, None, "test",
-            )))
-            .http_client(aws_smithy_http_client::Builder::new().build_http())
-            .endpoint_url(format!("http://{}", listener.local_addr()?))
-            .build();
-        let history = Arc::new(History {
+    fn history(&self) -> Arc<History> {
+        let config = &self.config;
+        Arc::new(History {
             s3: aws_sdk_s3::Client::from_conf(
-                aws_sdk_s3::config::Builder::from(&config)
+                aws_sdk_s3::config::Builder::from(config)
                     .force_path_style(true)
                     .build(),
             ),
-            db: aws_sdk_dynamodb::Client::new(&config),
+            db: aws_sdk_dynamodb::Client::new(config),
             table: "test-history".into(),
             bucket: "test-bucket".into(),
-        });
-        let (tx, calls) = mpsc::unbounded_channel();
-        let responses = Arc::new(Mutex::new(VecDeque::from(responses)));
-        let app = Router::new().fallback(move |request: Request| {
-            let tx = tx.clone();
-            let responses = responses.clone();
-            async move {
-                let (parts, body) = request.into_parts();
-                let data = to_bytes(body, 65536).await.expect("small test request");
-                tx.send((parts, data)).expect("captured request");
-                responses
-                    .lock()
-                    .expect("responses")
-                    .pop_front()
-                    .unwrap_or_else(|| StatusCode::BAD_REQUEST.into_response())
-            }
-        });
-        tokio::spawn(async move { axum::serve(listener, app).await });
-        Ok(Self { history, calls })
+        })
     }
 
     fn update(&mut self, cursor: &ThreadCursor, principal: &str) -> Result<Value> {
-        let (parts, body) = self.calls.try_recv()?;
-        assert_eq!(
-            parts.headers["x-amz-target"],
-            "DynamoDB_20120810.UpdateItem"
-        );
-        let request: Value = serde_json::from_slice(&body)?;
+        let request = self.request("DynamoDB_20120810.UpdateItem")?;
         assert_eq!(request["TableName"], "test-history");
         assert_eq!(
             request["Key"],
@@ -78,18 +32,6 @@ impl Aws {
         );
         Ok(request)
     }
-}
-
-fn ok() -> Response {
-    Json(json!({})).into_response()
-}
-
-fn rejected(item: Value) -> Response {
-    (
-        StatusCode::BAD_REQUEST,
-        Json(json!({"__type":"ConditionalCheckFailedException", "Item":item})),
-    )
-        .into_response()
 }
 
 #[tokio::test]
@@ -137,7 +79,7 @@ async fn gateway_scopes_continuations_by_trusted_context_only() -> Result<()> {
             })
             .to_string(),
         );
-        let reply = handle(proxy.router(), request, Some(aws.history.clone())).await?;
+        let reply = handle(proxy.router(), request, Some(aws.history())).await?;
         assert_eq!(reply.status(), expected);
         if expected == StatusCode::NOT_FOUND {
             let (_, body) = aws.calls.try_recv()?;
@@ -167,7 +109,7 @@ async fn uploads_before_publishing_and_claims_before_loading() -> Result<()> {
         ok(),
     ])
     .await?;
-    let store = aws.history.scoped("alice".into());
+    let store = aws.history().scoped("alice".into());
     let first = ThreadCursor::create();
     let before = now();
     assert!(store.commit(&first, Some(b"snapshot".to_vec())).await);
@@ -239,7 +181,7 @@ async fn rejects_contended_spent_expired_and_foreign_cursors_before_s3() -> Resu
         ("bob", json!({}), ThreadError::Missing),
     ] {
         let mut aws = Aws::start(vec![rejected(item)]).await?;
-        let store = aws.history.scoped(principal.into());
+        let store = aws.history().scoped(principal.into());
         assert_eq!(store.claim(&next).await, Err(error));
         aws.update(&next, principal)?;
         assert!(aws.calls.is_empty());
@@ -256,7 +198,7 @@ async fn failed_upload_cannot_publish_and_failed_read_releases_only_its_owner() 
         ok(),
     ])
     .await?;
-    let store = aws.history.scoped("alice".into());
+    let store = aws.history().scoped("alice".into());
     let first = ThreadCursor::create();
     assert!(!store.commit(&first, Some(b"test".to_vec())).await);
     assert_eq!(aws.calls.try_recv()?.0.method, "PUT");

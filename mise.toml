@@ -37,10 +37,19 @@ run = 'python -B scripts/deploy_bootstrap.py "${usage_profile?}" "${usage_github
 run = [{ task = "siwc:login", args = ["dev"] }]
 
 [tasks."siwc:login"]
-description = "Sign in with ChatGPT and overwrite the selected SIWC access token in SSM"
-usage = 'arg "<environment>" { choices "dev" "stg" "prod" }'
+description = "Sign in with ChatGPT and replace the selected SIWC upstream session"
+usage = '''
+arg "<environment>" { choices "dev" "stg" "prod" }
+flag "--candidate" help="Recover the OAuth grant on $LATEST after a rollback to SSM"
+flag "--legacy-version <version>" help="Sign in to SSM before rolling back to this numbered SSM-only Lambda version"
+'''
 raw = true
-run = 'python -B scripts/login_siwc.py "${usage_environment?}"'
+run = '''
+set -- "${usage_environment?}"
+if [ "${usage_candidate:-false}" = true ]; then set -- "$@" --candidate; fi
+if [ "${usage_legacy_version+x}" = x ]; then set -- "$@" --legacy-version "$usage_legacy_version"; fi
+exec python -B scripts/login_siwc.py "$@"
+'''
 
 [tasks."siwc:check"]
 description = "Check the Rust workspace and SIWC release tooling before packaging"

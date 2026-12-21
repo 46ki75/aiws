@@ -191,6 +191,12 @@ class ReleaseTest(unittest.TestCase):
             {"EventStream": events[:-1]},
             {"EventStream": [{"InvokeComplete": {"ErrorCode": "RuntimeError"}}]},
             {"EventStream": [{"PayloadChunk": {"Payload": b"{}"}}, events[-1]]},
+            {
+                "EventStream": [
+                    {"PayloadChunk": {"Payload": b'{"statusCode":503}' + b"\0" * 8}},
+                    events[-1],
+                ]
+            },
         ]:
             with self.subTest(response=response):
                 self.client.reset_mock()

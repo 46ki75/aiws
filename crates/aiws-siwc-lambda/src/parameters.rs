@@ -1,20 +1,28 @@
 use std::{env, sync::Arc};
 
 use aiws_siwc::InferenceProxy;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use aws_sdk_ssm::types::{Parameter, ParameterType};
 use aws_smithy_http_client::{Builder, tls};
 
-use crate::history::History;
+use crate::{history::History, oauth::Credentials};
 
 pub(super) async fn load_proxy() -> Result<(InferenceProxy, Option<Arc<History>>)> {
-    let prefix = match env::var("AIWS_SIWC_PARAMETER_PREFIX") {
-        Ok(prefix) => prefix,
-        Err(env::VarError::NotPresent) => {
-            return Ok((InferenceProxy::for_gateway(None).await?, None));
+    let setting = |name: &str| -> Result<Option<String>> {
+        match env::var(name) {
+            Ok(value) => {
+                ensure!(!value.trim().is_empty(), "Empty credential setting: {name}");
+                Ok(Some(value))
+            }
+            Err(env::VarError::NotPresent) => Ok(None),
+            Err(error) => Err(error).context("Invalid SIWC credential configuration"),
         }
-        Err(error) => return Err(error).context("Invalid AIWS_SIWC_PARAMETER_PREFIX"),
     };
+    let prefix = setting("AIWS_SIWC_PARAMETER_PREFIX")?;
+    let table = setting("AIWS_SIWC_OAUTH_TABLE")?;
+    if prefix.is_none() && table.is_none() {
+        return Ok((InferenceProxy::for_gateway(None).await?, None));
+    }
     let http = Builder::new()
         .tls_provider(tls::Provider::Rustls(
             tls::rustls_provider::CryptoMode::Ring,
@@ -24,20 +32,22 @@ pub(super) async fn load_proxy() -> Result<(InferenceProxy, Option<Arc<History>>
         .http_client(http)
         .load()
         .await;
-    let access = format!("{prefix}-access-token");
-    let response = aws_sdk_ssm::Client::new(&config)
-        .get_parameters()
-        .names(&access)
-        .with_decryption(true)
-        .send()
-        .await
-        .context("Cannot load the SIWC access token from Parameter Store")?;
-    let proxy = InferenceProxy::for_gateway(Some(secret(response.parameters(), &access)?)).await?;
+    let store = Credentials {
+        table: table.map(|name| (aws_sdk_dynamodb::Client::new(&config), name)),
+        legacy: prefix.map(|name| {
+            (
+                aws_sdk_ssm::Client::new(&config),
+                format!("{name}-access-token"),
+            )
+        }),
+    };
+    let proxy = InferenceProxy::for_gateway_store(store)
+        .context("Cannot initialize SIWC OAuth credentials")?;
     Ok((proxy, History::configured(&config)?))
 }
 
 // GetParameters can succeed with a missing name.
-fn secret<'a>(parameters: &'a [Parameter], name: &str) -> Result<&'a str> {
+pub(super) fn secret<'a>(parameters: &'a [Parameter], name: &str) -> Result<&'a str> {
     parameters
         .iter()
         .find(|p| p.name() == Some(name) && p.r#type() == Some(&ParameterType::SecureString))

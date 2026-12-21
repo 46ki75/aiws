@@ -15,17 +15,41 @@ variable "reserved_concurrent_executions" {
 data "aws_caller_identity" "current" {}
 data "aws_region" "current" {}
 
+variable "legacy_ssm" {
+  description = "Keep the existing access-token parameter readable during OAuth migration and rollback."
+  type        = bool
+  default     = false
+  nullable    = false
+}
+
+variable "oauth_table" {
+  type     = object({ name = string, arn = string })
+  nullable = false
+}
+
+# Keep the physical policy and update it in place, including when retiring SSM.
 resource "aws_iam_role_policy" "parameters" {
   name = "${local.function_name}-parameters"
   role = aws_iam_role.execution.name
 
   policy = jsonencode({
     Version = "2012-10-17"
-    Statement = [{
-      Effect   = "Allow"
-      Action   = "ssm:GetParameters"
-      Resource = "arn:aws:ssm:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:parameter/${local.function_name}-access-token"
-    }]
+    Statement = concat(
+      [{
+        Effect   = "Allow"
+        Action   = ["dynamodb:GetItem", "dynamodb:UpdateItem"]
+        Resource = var.oauth_table.arn
+        Condition = {
+          "ForAllValues:StringEquals" = { "dynamodb:LeadingKeys" = ["active"] }
+          Null                        = { "dynamodb:LeadingKeys" = "false" }
+        }
+      }],
+      var.legacy_ssm ? [{
+        Effect   = "Allow"
+        Action   = "ssm:GetParameters"
+        Resource = "arn:aws:ssm:${data.aws_region.current.region}:${data.aws_caller_identity.current.account_id}:parameter/${local.function_name}-access-token"
+      }] : []
+    )
   })
 }
 
@@ -80,11 +104,11 @@ resource "aws_lambda_function" "siwc" {
   }
 
   environment {
-    variables = {
-      AIWS_SIWC_PARAMETER_PREFIX = local.function_name
-      AIWS_SIWC_HISTORY_TABLE    = var.history_table.name
-      AIWS_SIWC_HISTORY_BUCKET   = var.history_bucket.name
-    }
+    variables = merge({
+      AIWS_SIWC_OAUTH_TABLE    = var.oauth_table.name
+      AIWS_SIWC_HISTORY_TABLE  = var.history_table.name
+      AIWS_SIWC_HISTORY_BUCKET = var.history_bucket.name
+    }, var.legacy_ssm ? { AIWS_SIWC_PARAMETER_PREFIX = local.function_name } : {})
   }
 
   depends_on = [aws_iam_role_policy.logs, aws_iam_role_policy.parameters, aws_iam_role_policy.history]

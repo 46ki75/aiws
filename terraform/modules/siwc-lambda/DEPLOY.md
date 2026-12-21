@@ -4,9 +4,12 @@ Terraform creates `aiws-<environment>-siwc` with an [inert placeholder](bootstra
 on `$LATEST`. It never publishes versions or creates aliases. [Release SIWC](#deploy-or-roll-back)
 publishes application code, tests `blue` and only then creates or updates `green`.
 The [Regional REST API](../proxy-api/) invokes only `green`.
-For a first deployment or migration, set `public_endpoint_enabled = false` in the
-[selected root](../../environments/), then [enable access](#enable-the-endpoint)
-after verifying `green`.
+
+For a first deployment or a migration that requires downtime, set
+`public_endpoint_enabled = false` in the [selected root](../../environments/),
+then [enable access](#enable-the-endpoint) after verifying `green`.
+For the [in-place migration from SSM](#migrate-from-an-ssm-access-token), leave
+`public_endpoint_enabled` unchanged.
 
 ## Upgrade existing functions
 
@@ -21,6 +24,63 @@ its new SSO trust. Verify both alias versions are unchanged after the apply.
 Future Terraform configuration updates affect `$LATEST`; a separate release
 is required to publish versioned settings. Function deletion is blocked. Do not
 use the Terraform role for [local releases](#local-working-tree-dev-only).
+
+## Migrate from an SSM access token
+
+Migrate dev first, then staging and production. The existing access token cannot
+be converted into a refresh token. Keep `legacy_ssm = true` in each existing
+root until that environment no longer needs the old version for rollback.
+
+1. [Update bootstrap](../../../bootstrap/DEPLOY.md#deploy-bootstrap), preserving the
+   GitHub OIDC mode. Verify the `RotateUpstreamGrant` boundary statement in all
+   target accounts before merging the Terraform changes that depend on it.
+2. Apply Terraform. Expect in-place updates to the credentials policy and
+   `$LATEST` environment, not code, tables, aliases or public mappings.
+3. [Release SIWC](#deploy-or-roll-back). Until the first grant exists, the new
+   version can read the existing `SecureString`. A release smoke test does not
+   check whether that token still works.
+4. After verifying `green`, [sign in once](#sign-in-with-chatgpt). Confirm the
+   task reports `aiws-<environment>-oauth`, not the SSM parameter. Verify
+   authorized inference. After renewal, check that `revision` changed and
+   `expires_at` advanced using a DynamoDB projection of **only those fields**.
+
+To retire SSM, remove `legacy_ssm = true` from that root, apply Terraform and
+release again. This removes the role's SSM read permission immediately and omits
+`AIWS_SIWC_PARAMETER_PREFIX` from the new version. It does not delete the old
+parameter. Have an administrator retire it separately after the rollback window.
+
+### Roll back to an SSM-only version
+
+Rolling back code does not roll back credentials. Prefer a version that supports
+DynamoDB. If you need an earlier SSM-only version:
+
+1. Confirm `legacy_ssm = true` is applied and the execution role still has
+   `ssm:GetParameters`. Do not overlap sign-in with a deployment.
+2. **Before** starting the rollback, [sign in](#sign-in-with-chatgpt) with
+   `mise run --silent siwc:login stg --legacy-version 3`, substituting the
+   environment and exact rollback version. This checks the account, `$LATEST`
+   and the numbered version before and after consent. It writes only the fresh
+   access token to SSM, without reading DynamoDB or moving an alias.
+3. Check the reported parameter name and estimated UTC expiry. Allow time for
+   approval and cutover; repeat sign-in first if there is not enough time.
+   [Roll back](#deploy-or-roll-back) to that same version and verify authenticated
+   inference. The smoke test does not verify issuer acceptance. Warm legacy
+   instances may still use a cached token; if that is unacceptable, use an
+   OAuth-capable version instead.
+
+Once the legacy version is `green`, ordinary sign-in targets SSM again. Never
+copy a rotating grant to SSM or restore a previous refresh token.
+
+### Return to OAuth after an SSM rollback
+
+If `green` is SSM-only and the OAuth grant is incomplete, revoked, blocked, or
+has an unresolved claim, a new OAuth version cannot pass release checks. If a
+refresh is running, let it finish first. After Terraform configures `$LATEST` and
+**before** the next release, run `mise run --silent siwc:login stg --candidate`
+(substitute the target environment). This explicitly replaces the grant in the
+expected OAuth table configured on `$LATEST`; it never writes to SSM or moves
+an alias. The table is shared by all OAuth-enabled versions. Then release and
+verify `green`.
 
 ## Upgrade from two client credentials
 
@@ -51,8 +111,9 @@ Check [regional logging](../../../bootstrap/DEPLOY.md#api-gateway-logging),
 [DNS validation](../../../bootstrap/DEPLOY.md#proxy-domains),
 [account-wide JWT issuance](../account-baseline/DEPLOY.md#check-the-account) and
 [regional concurrency](#enable-the-endpoint) before applying. Each root reserves
-20 Lambda executions. For GitHub releases, enable GitHub OIDC in the stack so
-Terraform can create the separate release role. Require approval in
+20 Lambda executions. For a new installation, omit `legacy_ssm = true` from the
+root. For GitHub releases, enable GitHub OIDC in the stack so Terraform can
+create the separate release role. Require approval in
 `aiws-<environment>` and restrict deployments to `main`. Approval allows
 running code with the Lambda execution role.
 
@@ -79,24 +140,45 @@ to Terraform, GitHub Actions, or inference clients.
 
 ## Sign in with ChatGPT
 
-For sign-in and local builds, run `mise install` and `rustup toolchain install --no-self-update`
-from the repository root. Use AWS CLI v2 with target-account credentials that allow
-`ssm:PutParameter`, not the Terraform role. Export `AIWS_SIWC_HOST_ID` in your shell profile. If this host
-has no ID yet, run `python -m uuid` once and reuse the resulting UUIDv4.
-The task does not load `.env`.
+This is the shared **upstream** login, separate from gateway credentials and
+per-caller message history. Run `mise install` and `rustup toolchain install --no-self-update`
+from the repository root. Export `AIWS_SIWC_HOST_ID` in your shell profile. If
+this host has no ID yet, run `python -m uuid` once and reuse that UUIDv4. The task
+does not load `.env`.
+
+Use AWS CLI v2 with a target-account administrator profile, not the Terraform or
+release role. Do not overlap sign-in with a deployment. The task checks the STS
+account and needs `lambda:GetFunctionConfiguration` plus `lambda:ListAliases`
+for automatic target selection. OAuth sign-in requires `dynamodb:GetItem` and
+`dynamodb:PutItem` on the `active` key of `aiws-<environment>-oauth` in
+`ap-northeast-1`. Signing in to an SSM-only version, including [rollback
+preparation](#roll-back-to-an-ssm-only-version), needs `ssm:PutParameter` instead.
 
 ```sh
 mise run --silent siwc:login stg  # dev, stg, or prod
 ```
 
-The task checks the selected AWS account before opening your browser. Grant ChatGPT
-plan access. The task writes only the access token to `aiws-<environment>-siwc-access-token`
-as a `SecureString` in `ap-northeast-1` using the default `aws/ssm` key. It
-replaces the previous value without changing gateway keys or Lambda versions.
+Grant ChatGPT plan access in the browser. The task follows the configuration of
+`green` (or `$LATEST` if there is no `green` yet). It conditionally replaces one
+DynamoDB item containing the issued client ID, access and refresh tokens, revision
+and renewal times. A newer login or completed rotation during sign-in prevents
+the write. Check the destination and retry with a fresh login if needed. If the
+serving version has only an SSM prefix, the task writes only the access token to
+`aiws-<environment>-siwc-access-token` as a `SecureString` instead.
 
-Repeat the task when the access token expires. There is no automatic refresh.
-Lambda loads the token at cold start; warm instances
-keep their previous value. Rolling back a release does not roll back secrets.
+On `green`, Lambda loads credentials when an authenticated request needs them.
+It rechecks on the first request after 60 seconds or sooner when renewal is
+due. It claims the current revision, exchanges the refresh token once and stores
+the replacement before inference. Other workers reuse the result
+or return a temporary `503` during contention. There is no scheduled job or
+inference replay. Older SSM-only binaries may keep a cached token until restart.
+
+If the issuer revokes the grant, rejects the client, or withdraws plan access,
+all workers require a fresh browser login once they read the blocked grant.
+If a refresh stays in progress or its outcome is uncertain, sign in again;
+**never clear the claim or delete the item**. The issuer may have consumed the
+token. Claims do not time out. Only an absent item permits legacy fallback,
+never a read error, invalid grant, revocation or pending claim.
 
 ## Client authentication
 
@@ -345,7 +427,7 @@ GitHub approval, or Terraform apply. It does not [enable the endpoint](#enable-t
 
 Staging and production trust only the protected GitHub release workflow. The
 [release role](release.tf) needs `lambda:CreateAlias` and `lambda:UpdateAlias`
-on the SIWC function itself. Keep the domain mapping disabled until `green` is verified.
+on the SIWC function itself.
 
 Merge the release changes into `main`, update your checkout, and sign in to
 GitHub CLI with Actions write access:
@@ -358,10 +440,10 @@ mise run --silent siwc:deploy stg  # dev, stg, or prod
 The task checks for uncommitted release files and verifies that `HEAD` matches
 GitHub's `main`. It starts [Release SIWC](https://github.com/46ki75/aiws/actions/workflows/release-siwc.yml),
 which builds the remote commit, not a local ZIP. Check the run's commit, approve
-the matching `aiws-<environment>` job, and wait for `green` to be updated
-before enabling the domain mapping. The task does not wait for the workflow
-or apply Terraform. `siwc:deploy:dev` is shorthand for `siwc:deploy dev`;
-both deploy GitHub's `main`, not your working tree.
+the matching `aiws-<environment>` job, and [verify `green`](#verify-the-release).
+The task does not wait for the workflow or apply Terraform. `siwc:deploy:dev`
+is shorthand for `siwc:deploy dev`; both deploy GitHub's `main`, not your
+working tree.
 
 In GitHub, run **Actions → Release SIWC → Run workflow** on `main`, select
 `dev`, `stg` or `prod`, then choose the operation:
@@ -370,15 +452,22 @@ In GitHub, run **Actions → Release SIWC → Run workflow** on `main`, select
   dependency lock before building the ZIP. Publishing requires approval.
   Run `mise run --silent siwc:check` to repeat these checks locally. Terraform
   checks stay in [CI](../../../.github/workflows/ci.yml), not the release build.
-- **rollback** skips the build. Enter the previous green version number from the
+- **rollback** skips the build. [Prepare SSM first](#roll-back-to-an-ssm-only-version)
+  if the target is SSM-only. Enter the previous green version number from the
   deployment summary in `rollback_version`. The first release has no rollback target.
 
 ### Verify the release
 
 Local and GitHub releases create or move `blue` first and invoke it with a REST event
 that lacks a gateway key ID. The test checks the executed version and a
-streamed `401` authentication error. It bypasses API Gateway and does not
-perform inference or verify the upstream token. If the test fails, `green` stays
+streamed `401` authentication error. OAuth-enabled candidates recheck storage on
+`blue` without exchanging a token. The probe returns `503` for a failed read,
+pending refresh, blocked grant or OAuth item without a usable refresh token.
+If a refresh is still running, retry the release once it finishes. For an
+interrupted refresh, [sign in again](#sign-in-with-chatgpt) or use
+[candidate recovery after an SSM rollback](#return-to-oauth-after-an-ssm-rollback).
+The test bypasses API Gateway and does not perform inference or verify issuer
+acceptance of the upstream token. If the test fails, `green` stays
 unchanged or absent. Otherwise the [release script](../../../scripts/release_siwc.py)
 records the previous `green` version, if any, then creates the alias or
 [updates it conditionally](https://docs.aws.amazon.com/lambda/latest/api/API_UpdateAlias.html).

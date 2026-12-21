@@ -6,6 +6,8 @@ use tokio::{net::TcpListener, sync::Notify, time::timeout};
 
 use super::*;
 
+mod rotating;
+
 const INITIAL: &str = "initial-refresh";
 
 #[test]
@@ -71,9 +73,13 @@ fn access_cache_refreshes_before_expiry() -> Result<()> {
     let response: RefreshResponse =
         serde_json::from_value(Step::success(INITIAL, "access", "replacement").body)?;
     let started = Instant::now();
-    let (rotated, access) = response.into_tokens(started);
-    let access = access.expect("valid test access token");
-    assert_eq!(rotated, "replacement");
+    let (access, shared) = response
+        .access
+        .context("access metadata")?
+        .validate(started, 50)
+        .expect("valid test access token");
+    assert_eq!((shared.refresh_at, shared.expires_at), (3590, 3650));
+    assert_eq!(response.refresh_token, "replacement");
     assert_eq!(access.header, "Bearer access");
     assert!(access.header.is_sensitive());
     assert_eq!(access.expires_at, started + Duration::from_secs(3600));
@@ -101,7 +107,7 @@ async fn shares_cached_access_and_resumes_with_the_latest_rotation() -> Result<(
     assert_eq!(second, first);
     assert_eq!(upstream.remaining().await, 2);
 
-    let fields = session.lock().await.store.fields().await?;
+    let fields = redis.store().await?.fields().await?;
     assert_eq!(fields["refresh_token"], "refresh-1");
     assert!(!fields.values().any(|value| value.contains("access-1")));
     session
@@ -125,7 +131,7 @@ async fn shares_cached_access_and_resumes_with_the_latest_rotation() -> Result<(
         Ok(HeaderValue::from_static("Bearer access-3"))
     );
     assert_eq!(upstream.remaining().await, 0);
-    resumed.lock().await.store.delete().await?;
+    redis.store().await?.delete().await?;
     Ok(())
 }
 
@@ -154,19 +160,19 @@ async fn preserves_credentials_on_temporary_failure_and_clears_revoked_token() -
         1,
         "temporary failures must be backed off"
     );
-    let fields = session.lock().await.store.fields().await?;
+    let fields = redis.store().await?.fields().await?;
     assert_eq!(fields["refresh_token"], INITIAL);
     assert!(fields["claim"].is_empty());
     session.lock().await.retry_at = Instant::now();
     assert_eq!(auth.header(None).await, Err(Failure::Reauthorize));
-    assert!(session.lock().await.store.fields().await?["refresh_token"].is_empty());
+    assert!(redis.store().await?.fields().await?["refresh_token"].is_empty());
     drop(auth);
     drop(session);
 
     let resumed = upstream.session(&redis, Some(INITIAL)).await?;
     let auth = Authorization(Mode::Refresh(resumed.clone()));
     assert_eq!(auth.header(None).await, Err(Failure::Reauthorize));
-    resumed.lock().await.store.delete().await?;
+    redis.store().await?.delete().await?;
     Ok(())
 }
 
@@ -208,7 +214,7 @@ async fn serializes_refreshes_across_servers_even_if_the_caller_disconnects() ->
     timeout(Duration::from_secs(2), refresh).await??;
     auth.close().await?;
     assert_eq!(
-        session.lock().await.store.fields().await?["refresh_token"],
+        redis.store().await?.fields().await?["refresh_token"],
         "rotated-1"
     );
     competitor.lock().await.retry_at = Instant::now();
@@ -217,7 +223,7 @@ async fn serializes_refreshes_across_servers_even_if_the_caller_disconnects() ->
         Ok(HeaderValue::from_static("Bearer access-2"))
     );
     assert_eq!(upstream.remaining().await, 0);
-    session.lock().await.store.delete().await?;
+    redis.store().await?.delete().await?;
     Ok(())
 }
 
@@ -239,12 +245,44 @@ async fn an_uncertain_exchange_leaves_a_claim_and_does_not_replay_the_token() ->
     drop(session);
 
     let resumed = upstream.session(&redis, Some(INITIAL)).await?;
-    let fields = resumed.lock().await.store.fields().await?;
+    let fields = redis.store().await?.fields().await?;
     assert_eq!(fields["refresh_token"], INITIAL);
     assert!(!fields["claim"].is_empty());
     let auth = Authorization(Mode::Refresh(resumed.clone()));
     assert_eq!(auth.header(None).await, Err(Failure::RefreshInProgress));
-    resumed.lock().await.store.delete().await?;
+    redis.store().await?.delete().await?;
+    Ok(())
+}
+
+#[tokio::test]
+#[ignore = "requires a test Redis database at AIWS_SIWC_TEST_REDIS_URL"]
+async fn rejected_redis_registrations_cannot_be_reclaimed_or_reseeded() -> Result<()> {
+    for replacement in [None, Some("rotated")] {
+        let redis = TestRedis::from_env()?;
+        let store = Store::open_for_test(&redis.url, &redis.client_id, Some(INITIAL)).await?;
+        let attempt = store.prepare_claim().await?;
+        assert!(matches!(store.claim(&attempt).await?, Claim::Acquired(_)));
+        let update = Update::RequireLogin(replacement.map(String::from));
+        assert!(store.finish(attempt.owner, &update).await?);
+        assert!(store.finish(attempt.owner, &update).await?);
+        let other = redis.store().await?;
+        assert!(matches!(
+            other.claim(&other.prepare_claim().await?).await?,
+            Claim::NoToken
+        ));
+        let fields = other.fields().await?;
+        assert_eq!(
+            fields["blocked_refresh_token"],
+            replacement.unwrap_or(INITIAL)
+        );
+        assert!(fields["refresh_token"].is_empty());
+        assert!(
+            Store::activate(&redis.url, &redis.client_id, INITIAL)
+                .await
+                .is_err()
+        );
+        other.delete().await?;
+    }
     Ok(())
 }
 
@@ -259,12 +297,12 @@ async fn redis_commit_is_owner_checked_and_idempotent() -> Result<()> {
     assert!(!store.finish(Uuid::new_v4(), &Update::Revoke).await?);
     assert!(
         store
-            .finish(attempt.owner, &Update::Rotate("rotated".into()))
+            .finish(attempt.owner, &Update::Rotate("rotated".into(), None))
             .await?
     );
     assert!(
         store
-            .finish(attempt.owner, &Update::Rotate("stale-retry".into()))
+            .finish(attempt.owner, &Update::Rotate("stale-retry".into(), None))
             .await?
     );
     assert!(matches!(store.claim(&attempt).await?, Claim::Changed));
@@ -283,6 +321,10 @@ struct TestRedis {
 }
 
 impl TestRedis {
+    async fn store(&self) -> Result<Store> {
+        Store::open_for_test(&self.url, &self.client_id, None).await
+    }
+
     fn from_env() -> Result<Self> {
         Ok(Self {
             url: env::var("AIWS_SIWC_TEST_REDIS_URL")

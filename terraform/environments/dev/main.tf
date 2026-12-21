@@ -19,6 +19,8 @@ module "siwc_lambda" {
   environment                    = "dev"
   permissions_boundary_arn       = module.account_baseline.permissions_boundary_arn
   github_releases                = module.account_baseline.github_oidc_enabled
+  legacy_ssm                     = true
+  oauth_table                    = module.proxy_storage.oauth_table
   history_table                  = module.proxy_storage.history_table
   history_bucket                 = module.proxy_storage.history_bucket
   reserved_concurrent_executions = 20

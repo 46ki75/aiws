@@ -142,6 +142,13 @@ permissions by role ARN. Only execution roles can be passed to Lambda, and only
 the logging role to API Gateway. Review trust policies separately: the boundary
 does not control who can assume a role.
 
+For [SIWC OAuth migration](../terraform/modules/siwc-lambda/DEPLOY.md#migrate-from-an-ssm-access-token),
+update this stack before applying the Lambda configuration. `RotateUpstreamGrant`
+limits the execution role to `GetItem` and `UpdateItem` on the `active` key of
+this account's OAuth table. The Terraform role manages table configuration, not
+DynamoDB items. An administrator [seeds the grant](../terraform/modules/siwc-lambda/DEPLOY.md#sign-in-with-chatgpt)
+outside Terraform and the release workflow.
+
 ## Optional GitHub Actions access
 
 Choose `disabled`, `create` for a new provider, or `existing` to reuse the

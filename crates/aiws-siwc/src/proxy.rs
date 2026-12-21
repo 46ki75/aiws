@@ -23,8 +23,8 @@ use subtle::ConstantTimeEq;
 use tokio::signal::unix::{SignalKind, signal};
 use url::Url;
 
-pub use auth::seed_redis;
 use auth::{Authorization, Failure};
+pub use auth::{oauth, seed_redis};
 
 const PATH: &str = "/v1/responses";
 const REQUEST_ID: &str = "x-request-id";
@@ -108,6 +108,16 @@ impl InferenceProxy {
         }
     }
 
+    /// Follow shared OAuth credentials, rechecking the active grant once per active minute.
+    /// The host must authenticate each request before setting `GatewayAuthorized`.
+    pub fn for_gateway_store(store: impl oauth::OAuthStore + 'static) -> Result<Self> {
+        Self::new(
+            Authorization::for_gateway(store)?,
+            ClientAuth::Gateway,
+            None,
+        )
+    }
+
     async fn configured(client_auth: ClientAuth) -> Result<Self> {
         let settings = auth::load_process_settings(&history::SETTINGS)?;
         let history = history::Store::from_settings(&settings, &client_auth)?;
@@ -136,6 +146,12 @@ impl InferenceProxy {
     /// request extension supplied by a trusted host.
     pub fn router(&self) -> Router {
         self.router.clone()
+    }
+
+    /// Recheck credential storage for a release probe without using a refresh
+    /// token or performing inference. This does not verify issuer acceptance.
+    pub async fn credentials_ready(&self) -> bool {
+        self.authorization.ready().await
     }
 
     /// Lets an in-flight token rotation finish before the host runtime stops.
@@ -428,12 +444,12 @@ fn auth_error(error: Failure) -> Response {
         Failure::Reauthorize => (
             StatusCode::UNAUTHORIZED,
             "authentication_error",
-            "The ChatGPT session has expired or been revoked. Run aiws-siwc login | aiws-siwc redis and restart the proxy.",
+            "The ChatGPT session has expired or been revoked. The proxy operator must sign in again.",
         ),
         Failure::InvalidClient => (
             StatusCode::UNAUTHORIZED,
             "authentication_error",
-            "OpenAI rejected the stored OAuth client ID. Run aiws-siwc login | aiws-siwc redis and restart the proxy.",
+            "OpenAI rejected the OAuth client for this grant. The proxy operator must sign in again.",
         ),
         Failure::MissingPlanPermission => (
             StatusCode::FORBIDDEN,
@@ -448,17 +464,17 @@ fn auth_error(error: Failure) -> Response {
         Failure::Storage => (
             StatusCode::SERVICE_UNAVAILABLE,
             "server_error",
-            "Redis OAuth session storage is unavailable.",
+            "ChatGPT credentials are temporarily unavailable.",
         ),
         Failure::RefreshInProgress => (
             StatusCode::SERVICE_UNAVAILABLE,
             "server_error",
-            "Another refresh is in progress. Retry shortly. If it was interrupted, run aiws-siwc login | aiws-siwc redis and restart the proxy.",
+            "Another refresh is in progress. Retry shortly. If it was interrupted, the proxy operator must sign in again.",
         ),
         Failure::RefreshUncertain => (
             StatusCode::UNAUTHORIZED,
             "authentication_error",
-            "Could not confirm token rotation. Run aiws-siwc login | aiws-siwc redis and restart the proxy.",
+            "Could not confirm token rotation. The proxy operator must sign in again.",
         ),
     };
     api_error(status, kind, message)

@@ -39,7 +39,7 @@ resource "aws_dynamodb_table" "oauth" {
   hash_key                    = "id"
   tags                        = local.tags
 
-  # The active registration pointer and each client session have distinct IDs.
+  # One active item, atomically replaced on sign-in. Older grants are not retained.
   attribute {
     name = "id"
     type = "S"

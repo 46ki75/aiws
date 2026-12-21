@@ -5,7 +5,7 @@ use std::{
     env,
     io::{self, IsTerminal, Read, Write},
     sync::Arc,
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use anyhow::{Context, Result, bail, ensure};
@@ -18,7 +18,8 @@ use tokio::{
 use url::Url;
 use uuid::Uuid;
 
-use store::{Attempt, Claim, Seed, Store, Update};
+use oauth::{Access, Attempt, Claim, Grant, OAuthStore, Update};
+use store::{Seed, Store};
 
 use super::RefreshSpawner;
 use crate::{ISSUER, PLAN_SCOPE, RESOURCE};
@@ -28,9 +29,11 @@ pub(super) const REDIS_URL: &str = "REDIS_URL";
 const KV_URL: &str = "KV_URL";
 const SETTINGS: [&str; 3] = [ACCESS_TOKEN, REDIS_URL, KV_URL];
 const MAX_IMPORT_BYTES: u64 = 1024 * 1024;
+const RECHECK: Duration = Duration::from_secs(60);
 const RETRY_DELAY: Duration = Duration::from_secs(10);
 const CONTENTION_DELAY: Duration = Duration::from_secs(1);
 
+pub mod oauth;
 mod store;
 #[cfg(test)]
 mod tests;
@@ -52,7 +55,16 @@ impl Authorization {
         let redis_url = settings.remove(REDIS_URL).context(
             "Set REDIS_URL for automatic refresh, or AIWS_SIWC_ACCESS_TOKEN for manual mode",
         )?;
-        let store = Store::active(&redis_url).await?;
+        Self::rotating(Store::active(&redis_url).await?, None)
+    }
+
+    pub(super) fn for_gateway(store: impl OAuthStore + 'static) -> Result<Self> {
+        // Load only for authenticated requests and explicit release probes.
+        // A tombstone must not crash the runtime before it can return a 401.
+        Self::rotating(store, Some(Instant::now()))
+    }
+
+    fn rotating(store: impl OAuthStore + 'static, reload_at: Option<Instant>) -> Result<Self> {
         let endpoint = Url::parse(&format!("{ISSUER}/api/accounts/oauth/token"))?;
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
@@ -60,9 +72,9 @@ impl Authorization {
             .timeout(Duration::from_secs(15))
             .build()
             .context("Cannot initialize the refresh HTTP client")?;
-        Ok(Self(Mode::Refresh(Arc::new(Mutex::new(Session::new(
-            store, http, endpoint,
-        ))))))
+        let mut session = Session::new(store, http, endpoint);
+        session.reload_at = reload_at;
+        Ok(Self(Mode::Refresh(Arc::new(Mutex::new(session)))))
     }
 
     pub(super) fn from_access_token(token: &str) -> Result<Self> {
@@ -95,6 +107,39 @@ impl Authorization {
                 }
                 receive.await.map_err(|_| Failure::Unavailable)?
             }
+        }
+    }
+
+    pub(super) async fn ready(&self) -> bool {
+        let Mode::Refresh(session) = &self.0 else {
+            return true;
+        };
+        let mut session = session.lock().await;
+        if session.closed {
+            return false;
+        }
+        match session.store.probe().await {
+            Ok(Grant::Manual(token)) => session.pending.is_none() && bearer_header(&token).is_ok(),
+            Ok(Grant::Active(attempt, access)) => {
+                if access.is_some_and(|value| value.cached().is_err()) {
+                    return false;
+                }
+                if let Some((owner, _)) = &session.pending {
+                    // Only gateway stores report an authoritative, unclaimed
+                    // revision. It either confirms our write or fences it out.
+                    if session.reload_at.is_none() {
+                        return false;
+                    }
+                    if attempt.version != owner.to_string() {
+                        let now = Instant::now();
+                        session.reload_at = Some(now);
+                        session.retry_at = now;
+                    }
+                    session.pending = None;
+                }
+                true
+            }
+            Ok(Grant::Busy | Grant::Revoked) | Err(_) => false,
         }
     }
 
@@ -206,7 +251,9 @@ pub(super) enum Failure {
 }
 
 struct Session {
-    store: Store,
+    store: Box<dyn OAuthStore>,
+    // Redis pins a registration at startup. Lambda follows new logins while warm.
+    reload_at: Option<Instant>,
     http: reqwest::Client,
     endpoint: Url,
     access: Option<CachedAccess>,
@@ -218,9 +265,10 @@ struct Session {
 }
 
 impl Session {
-    fn new(store: Store, http: reqwest::Client, endpoint: Url) -> Self {
+    fn new(store: impl OAuthStore + 'static, http: reqwest::Client, endpoint: Url) -> Self {
         Self {
-            store,
+            store: Box::new(store),
+            reload_at: None,
             http,
             endpoint,
             access: None,
@@ -239,6 +287,7 @@ impl Session {
             .filter(|token| {
                 self.pending.is_none()
                     && !self.closed
+                    && self.reload_at.is_none_or(|deadline| now < deadline)
                     && now < token.expires_at
                     && (now < token.refresh_at || now < self.retry_at)
             })
@@ -250,6 +299,13 @@ impl Session {
             return Err(Failure::Unavailable);
         }
         self.flush().await.map_err(|_| Failure::Storage)?;
+        if self
+            .reload_at
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            self.blocked = None;
+            self.access = None;
+        }
         if let Some(error) = self.blocked {
             return Err(error);
         }
@@ -260,70 +316,130 @@ impl Session {
             return Err(Failure::Unavailable);
         }
 
-        // Redis may have granted the claim even if the reply was lost. Retry with
-        // the same owner until we know whether we can start the OAuth exchange.
-        let attempt = match self.acquiring.take() {
-            Some(attempt) => attempt,
-            None => match self.store.prepare_claim().await {
-                Ok(attempt) => attempt,
-                Err(_) => return self.defer(Failure::Storage, RETRY_DELAY),
-            },
-        };
-        let claim = match self.store.claim(&attempt).await {
-            Ok(claim) => claim,
-            Err(_) => {
-                self.acquiring = Some(attempt);
-                return self.defer(Failure::Storage, RETRY_DELAY);
-            }
-        };
-        let refresh_token = match claim {
-            Claim::Acquired(token) => token,
-            Claim::Busy | Claim::Changed => {
-                return self.defer(Failure::RefreshInProgress, CONTENTION_DELAY);
-            }
-            Claim::NoToken => return self.block(Failure::Reauthorize),
-        };
-
-        let started = Instant::now();
-        let (update, result) = match self.exchange(&refresh_token).await {
-            Ok(response) => {
-                let (replacement, access) = response.into_tokens(started);
-                self.access = None;
-                let result = match access {
-                    Ok(access) => {
+        // If another worker finished between read and claim, use its new
+        // credential. Re-read once, not an unbounded loop on a busy grant.
+        let mut raced = false;
+        loop {
+            let attempt = if let Some(attempt) = self.acquiring.take() {
+                attempt
+            } else {
+                let grant = match self.store.load().await {
+                    Ok(grant) => grant,
+                    Err(_) => return self.defer(Failure::Storage, RETRY_DELAY),
+                };
+                if let Some(deadline) = &mut self.reload_at {
+                    *deadline = Instant::now() + RECHECK;
+                    self.access = None;
+                }
+                match grant {
+                    Grant::Manual(token) => {
+                        let access = CachedAccess::manual(&token).map_err(|_| Failure::Storage)?;
                         let header = access.header.clone();
                         self.access = Some(access);
-                        Ok(header)
+                        return Ok(header);
                     }
-                    Err(Failure::MissingPlanPermission) => {
-                        self.block(Failure::MissingPlanPermission)
+                    Grant::Revoked => return self.block(Failure::Reauthorize),
+                    Grant::Busy => return self.defer(Failure::RefreshInProgress, CONTENTION_DELAY),
+                    Grant::Active(attempt, access) => {
+                        if let Some(access) = access {
+                            self.access = access.cached()?;
+                            if let Some(header) = self.usable_now() {
+                                return Ok(header);
+                            }
+                        }
+                        attempt
                     }
+                }
+            };
+            match self.store.claim(&attempt).await {
+                Ok(Claim::Acquired(token)) => return self.refresh(attempt, &token).await,
+                Ok(Claim::Changed) if self.reload_at.is_some() && !raced => {
+                    self.access = None;
+                    raced = true;
+                }
+                Ok(Claim::Busy | Claim::Changed) => {
+                    if self.reload_at.is_some() {
+                        self.access = None;
+                    }
+                    return self.defer(Failure::RefreshInProgress, CONTENTION_DELAY);
+                }
+                Ok(Claim::NoToken) => return self.block(Failure::Reauthorize),
+                Err(_) => {
+                    // Only a lost claim reply can be retried, with the same owner.
+                    self.acquiring = Some(attempt);
+                    return self.defer(Failure::Storage, RETRY_DELAY);
+                }
+            }
+        }
+    }
+
+    async fn refresh(
+        &mut self,
+        attempt: Attempt,
+        refresh_token: &str,
+    ) -> Result<HeaderValue, Failure> {
+        let started = Instant::now();
+        // A successful conditional claim confirms the current revision even
+        // when a lost reply was retried after the previous cache deadline.
+        if let Some(deadline) = &mut self.reload_at {
+            *deadline = started + RECHECK;
+        }
+        let issued_at = unix_time();
+        let (update, result) = match self.exchange(&attempt.client_id, refresh_token).await {
+            Ok(response) => {
+                self.access = None;
+                // Explicitly denied scope trumps even malformed access fields.
+                let access = if response.scope_denied {
+                    Err(Failure::MissingPlanPermission)
+                } else {
+                    response
+                        .access
+                        .ok_or(Failure::Unavailable)
+                        .and_then(|value| value.validate(started, issued_at))
+                };
+                match access {
+                    Ok((cached, shared)) => {
+                        self.access = Some(cached);
+                        (Update::Rotate(response.refresh_token, Some(shared)), Ok(()))
+                    }
+                    Err(Failure::MissingPlanPermission) => (
+                        Update::RequireLogin(Some(response.refresh_token)),
+                        self.block(Failure::MissingPlanPermission),
+                    ),
                     Err(error) => {
                         self.retry_at = Instant::now() + RETRY_DELAY;
-                        Err(error)
+                        (Update::Rotate(response.refresh_token, None), Err(error))
                     }
-                };
-                (Update::Rotate(replacement), result)
+                }
             }
             Err(Failure::Reauthorize) => (Update::Revoke, self.block(Failure::Reauthorize)),
-            Err(Failure::InvalidClient) => (Update::Keep, self.block(Failure::InvalidClient)),
-            // The issuer may already have consumed the token. Leave the Redis claim
+            Err(Failure::InvalidClient) => (
+                Update::RequireLogin(None),
+                self.block(Failure::InvalidClient),
+            ),
+            // The issuer may already have consumed the token. Leave the durable claim
             // in place rather than letting another process replay the same token.
             Err(Failure::RefreshUncertain) => return self.block(Failure::RefreshUncertain),
-            Err(error) => (Update::Keep, self.defer(error, RETRY_DELAY)),
+            Err(error) => (Update::Keep, self.defer(error, RETRY_DELAY).map(|_| ())),
         };
         self.pending = Some((attempt.owner, update));
         self.flush().await.map_err(|_| Failure::Storage)?;
-        result
+        result?;
+        // Even a successful durable write can outlast a short-lived token.
+        self.usable_now().ok_or(Failure::Unavailable)
     }
 
-    async fn exchange(&self, refresh_token: &str) -> Result<RefreshResponse, Failure> {
+    async fn exchange(
+        &self,
+        client_id: &str,
+        refresh_token: &str,
+    ) -> Result<RefreshResponse, Failure> {
         let response = self
             .http
             .post(self.endpoint.clone())
             .form(&[
                 ("grant_type", "refresh_token"),
-                ("client_id", self.store.client_id()),
+                ("client_id", client_id),
                 ("refresh_token", refresh_token),
                 ("resource", RESOURCE),
             ])
@@ -341,42 +457,41 @@ impl Session {
                 .json()
                 .await
                 .map_err(|_| Failure::RefreshUncertain)?;
-            if response.refresh_token.trim().is_empty() {
+            if !oauth::valid_refresh_token(&response.refresh_token) {
                 return Err(Failure::RefreshUncertain);
             }
             return Ok(response);
         }
-        if response.status().is_client_error() {
+        // A proxy timeout or gateway error may hide a successful exchange,
+        // even if the gateway returned an OAuth-shaped error body.
+        if matches!(response.status().as_u16(), 400 | 401 | 403 | 429) {
             let error = response
                 .json::<OAuthError>()
                 .await
-                .map_err(|_| Failure::Unavailable)?;
+                .map_err(|_| Failure::RefreshUncertain)?;
             return Err(match error.error.as_str() {
-                "invalid_client" => Failure::InvalidClient,
+                "invalid_client" | "unauthorized_client" => Failure::InvalidClient,
                 "invalid_grant"
                 | "invalid_refresh_token"
                 | "token_expired"
                 | "refresh_token_expired"
                 | "refresh_token_invalidated"
                 | "refresh_token_reused" => Failure::Reauthorize,
-                _ => Failure::Unavailable,
+                "invalid_request"
+                | "invalid_scope"
+                | "unsupported_grant_type"
+                | "temporarily_unavailable"
+                | "rate_limit_exceeded" => Failure::Unavailable,
+                _ => Failure::RefreshUncertain,
             });
-        } else if response.status().is_server_error() {
-            // A gateway error may hide a successful exchange. Only a definite
-            // OAuth error lets us safely release the claim for another attempt.
-            return match response.json::<OAuthError>().await {
-                Ok(error)
-                    if matches!(
-                        error.error.as_str(),
-                        "temporarily_unavailable" | "server_error"
-                    ) =>
-                {
-                    Err(Failure::Unavailable)
-                }
-                _ => Err(Failure::RefreshUncertain),
-            };
         }
-        Err(Failure::Unavailable)
+        if response.status() == axum::http::StatusCode::SERVICE_UNAVAILABLE
+            && let Ok(error) = response.json::<OAuthError>().await
+            && error.error == "temporarily_unavailable"
+        {
+            return Err(Failure::Unavailable);
+        }
+        Err(Failure::RefreshUncertain)
     }
 
     fn defer(&mut self, error: Failure, delay: Duration) -> Result<HeaderValue, Failure> {
@@ -384,7 +499,7 @@ impl Session {
         self.usable_now().ok_or(error)
     }
 
-    fn block(&mut self, error: Failure) -> Result<HeaderValue, Failure> {
+    fn block<T>(&mut self, error: Failure) -> Result<T, Failure> {
         self.access = None;
         self.blocked = Some(error);
         Err(error)
@@ -397,10 +512,45 @@ impl Session {
             if !committed {
                 self.access = None;
                 self.blocked = Some(Failure::RefreshUncertain);
-                bail!("Redis no longer owns this refresh claim; sign in again");
+                if let Some(deadline) = &mut self.reload_at {
+                    *deadline = Instant::now();
+                }
+                bail!("OAuth refresh ownership changed");
             }
         }
         Ok(())
+    }
+}
+
+fn unix_time() -> u64 {
+    SystemTime::UNIX_EPOCH
+        .elapsed()
+        .unwrap_or_default()
+        .as_secs()
+}
+
+impl Access {
+    fn cached(&self) -> Result<Option<CachedAccess>, Failure> {
+        let started = Instant::now();
+        let now = SystemTime::UNIX_EPOCH
+            .elapsed()
+            .map_err(|_| Failure::Storage)?;
+        if self.refresh_at > self.expires_at {
+            return Err(Failure::Storage);
+        }
+        if now.as_secs() >= self.expires_at {
+            return Ok(None);
+        }
+        let deadline = |at: u64| {
+            started
+                .checked_add(Duration::from_secs(at).saturating_sub(now))
+                .ok_or(Failure::Storage)
+        };
+        Ok(Some(CachedAccess {
+            header: bearer_header(&self.token).map_err(|_| Failure::Storage)?,
+            refresh_at: deadline(self.refresh_at)?,
+            expires_at: deadline(self.expires_at)?,
+        }))
     }
 }
 
@@ -410,29 +560,45 @@ struct CachedAccess {
     expires_at: Instant,
 }
 
+impl CachedAccess {
+    fn manual(token: &str) -> Result<Self> {
+        let deadline = Instant::now() + RECHECK;
+        Ok(Self {
+            header: bearer_header(token)?,
+            refresh_at: deadline,
+            expires_at: deadline,
+        })
+    }
+}
+
 #[derive(Deserialize)]
 struct RefreshResponse {
     refresh_token: String,
+    // Only omission means unchanged scope. Invalid or explicitly narrower
+    // scope must block the replacement even if access metadata is malformed.
+    #[serde(default, rename = "scope", deserialize_with = "scope_denied")]
+    scope_denied: bool,
+    // A successful rotation must survive malformed or missing access fields.
+    #[serde(flatten)]
+    access: Option<IssuedAccess>,
+}
+
+fn scope_denied<'de, D: serde::Deserializer<'de>>(input: D) -> Result<bool, D::Error> {
+    let scope = serde_json::Value::deserialize(input)?;
+    Ok(!scope
+        .as_str()
+        .is_some_and(|scope| scope.split_ascii_whitespace().any(|s| s == PLAN_SCOPE)))
+}
+
+#[derive(Deserialize)]
+struct IssuedAccess {
     access_token: String,
     expires_in: u64,
     token_type: String,
-    scope: Option<String>,
 }
 
-impl RefreshResponse {
-    fn into_tokens(self, started: Instant) -> (String, Result<CachedAccess, Failure>) {
-        let access = self.access(started);
-        (self.refresh_token, access)
-    }
-
-    fn access(&self, started: Instant) -> Result<CachedAccess, Failure> {
-        if self.scope.as_ref().is_some_and(|scope| {
-            !scope
-                .split_ascii_whitespace()
-                .any(|scope| scope == PLAN_SCOPE)
-        }) {
-            return Err(Failure::MissingPlanPermission);
-        }
+impl IssuedAccess {
+    fn validate(self, started: Instant, issued_at: u64) -> Result<(CachedAccess, Access), Failure> {
         if self.expires_in == 0 || !self.token_type.eq_ignore_ascii_case("bearer") {
             return Err(Failure::Unavailable);
         }
@@ -441,11 +607,17 @@ impl RefreshResponse {
         if Instant::now() >= expires_at {
             return Err(Failure::Unavailable);
         }
-        Ok(CachedAccess {
+        let cached = CachedAccess {
             header: bearer_header(&self.access_token).map_err(|_| Failure::Unavailable)?,
             refresh_at: expires_at - (lifetime / 10).min(Duration::from_secs(60)),
             expires_at,
-        })
+        };
+        let shared = Access {
+            token: self.access_token,
+            refresh_at: issued_at.saturating_add((cached.refresh_at - started).as_secs()),
+            expires_at: issued_at.saturating_add(self.expires_in),
+        };
+        Ok((cached, shared))
     }
 }
 
