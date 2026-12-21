@@ -37,7 +37,7 @@ impl Attempt {
     }
 }
 
-pub(super) fn validate_client(id: &str) -> Result<()> {
+fn validate_client(id: &str) -> Result<()> {
     ensure!(
         !id.is_empty()
             && id.len() <= 200

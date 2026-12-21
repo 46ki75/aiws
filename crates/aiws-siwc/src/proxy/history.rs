@@ -1,220 +1,203 @@
-//! Standalone Redis history and shared message thread lifecycle.
+//! Single-use cursors over short-lived, compressed conversation snapshots.
 
-use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
 use futures_util::future::BoxFuture;
-use sha2::{Digest, Sha256};
+use serde::{Serialize, de::DeserializeOwned};
 use uuid::Uuid;
 
-use super::{
-    ClientAuth,
-    auth::REDIS_URL,
-    redis_store::{self, query},
-};
-
 #[cfg(test)]
-mod tests;
-mod turn;
+pub(super) mod tests;
 
-pub(crate) use turn::Turn;
-pub use turn::{ThreadCursor, ThreadError, ThreadStore};
-
-const URL: &str = "AIWS_SIWC_HISTORY_REDIS_URL";
-const SHARED: &str = "AIWS_SIWC_HISTORY_USE_SHARED_REDIS";
-const BUDGET: &str = "AIWS_SIWC_HISTORY_MAX_BYTES";
-pub(super) const SETTINGS: [&str; 3] = [URL, SHARED, BUDGET];
-const DEFAULT_BUDGET: u64 = 200 * 1024 * 1024;
-// Account for the hash, cursor, claim and index even for tiny snapshots.
-const ENTRY_OVERHEAD: u64 = 2048;
-
-// Keep just the latest snapshot. A claim neither consumes the cursor nor extends
-// retention. Its owner is the random ID of the prospective next turn.
-const CLAIM: &str = r"
-local head = redis.call('HGET', KEYS[1], 'head')
-if not head then return {'missing', ''} end
-if head ~= ARGV[1] then
-    if redis.call('HGET', KEYS[1], 'parent') == ARGV[1] then return {'advanced', ''} end
-    return {'missing', ''}
-end
-if redis.call('HGET', KEYS[1], 'owner') then return {'busy', ''} end
-if redis.call('HSTRLEN', KEYS[1], 'data') > tonumber(ARGV[3]) then return {'missing', ''} end
-redis.call('HSET', KEYS[1], 'owner', ARGV[2])
-return {'ok', redis.call('HGET', KEYS[1], 'data')}
-";
-
-const COMMIT: &str = include_str!("history/commit.lua");
-
-const RELEASE: &str = r"
-if redis.call('HGET', KEYS[1], 'owner') ~= ARGV[1] then return 0 end
-return redis.call('HDEL', KEYS[1], 'owner')
-";
-
-#[derive(Clone)]
-struct Budget {
-    limit: u64,
-    index: String,
+/// Why a continuation cannot be used. Never expose storage errors to the client.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ThreadError {
+    /// Unavailable, expired, unknown, or owned by another principal.
+    Missing,
+    /// The previous turn has already been continued.
+    Advanced,
+    /// Another request is continuing this turn.
+    Busy,
 }
 
+/// A proxy-generated turn ID and its validated predecessor, if any.
 #[derive(Clone)]
-pub(super) struct Store {
-    client: redis::Client,
-    scope: Sha256,
-    budget: Option<Budget>,
+pub struct ThreadCursor {
+    thread: Uuid,
+    id: String,
+    previous: Option<String>,
 }
 
-impl Store {
-    pub fn from_settings(
-        settings: &BTreeMap<String, String>,
-        auth: &ClientAuth,
-    ) -> Result<Option<Self>> {
-        let setting = |key: &str| {
-            settings
-                .get(key)
-                .map(String::as_str)
-                .filter(|v| !v.is_empty())
-        };
-        let shared = setting(SHARED)
-            .unwrap_or("false")
-            .parse::<bool>()
-            .with_context(|| format!("{SHARED} must be true or false"))?;
-        let (name, url, default_budget) = if let Some(url) = setting(URL) {
-            (URL, url, None)
-        } else if shared {
-            // load_process_settings already resolved REDIS_URL and its KV_URL fallback.
-            let url = setting(REDIS_URL).context("Shared history requires REDIS_URL or KV_URL")?;
-            (REDIS_URL, url, Some(DEFAULT_BUDGET))
-        } else {
-            return Ok(None);
-        };
-        let limit = if let Some(value) = setting(BUDGET) {
-            let bytes = value
-                .parse::<u64>()
-                .with_context(|| format!("Invalid {BUDGET}"))?;
-            // Redis Lua uses doubles for integer arithmetic.
-            ensure!(
-                bytes > 0 && bytes < (1 << 53),
-                "{BUDGET} must be a positive byte count below 2^53"
-            );
-            Some(bytes)
-        } else {
-            default_budget
-        };
-        let mut scope = Sha256::new();
-        match auth {
-            ClientAuth::Gateway => anyhow::bail!("Gateway history requires per-client isolation"),
-            ClientAuth::ApiKey(key) => scope.update(key.0.as_bytes()),
-            ClientAuth::LoopbackWithoutKey => scope.update(Uuid::new_v4().as_bytes()),
-        }
-        Ok(Some(Self {
-            client: redis_store::client(url, name)?,
-            scope,
-            budget: limit.map(|limit| Budget {
-                limit,
-                index: "aiws-siwc:history:{budget-v1}".into(),
-            }),
-        }))
-    }
+impl ThreadCursor {
+    /// Maximum size of either the compressed or uncompressed snapshot.
+    pub const MAX_BYTES: usize = 8 * 1024 * 1024;
+    /// Retain a cursor for one hour after a successful commit.
+    pub const TTL_SECONDS: u64 = 3600;
 
-    #[cfg(test)]
-    pub fn new(url: &str, auth: &ClientAuth) -> Result<Self> {
-        Self::from_settings(&BTreeMap::from([(URL.into(), url.into())]), auth)?
-            .context("Missing test history URL")
-    }
-
-    fn key(&self, cursor: &ThreadCursor) -> String {
-        let digest = self
-            .scope
-            .clone()
-            .chain_update(cursor.thread.as_bytes())
-            .finalize();
-        match &self.budget {
-            Some(budget) => format!("{}:thread:{digest:x}", budget.index),
-            None => format!("aiws-siwc:history:v1:{digest:x}"),
+    fn new(thread: Uuid, previous: Option<String>) -> Self {
+        Self {
+            thread,
+            id: format!("{}_{}", thread.simple(), Uuid::new_v4().simple()),
+            previous,
         }
     }
-}
 
-impl ThreadStore for Store {
-    fn claim<'a>(
-        &'a self,
-        cursor: &'a ThreadCursor,
-    ) -> BoxFuture<'a, Result<Vec<u8>, ThreadError>> {
-        Box::pin(async move {
-            let (status, data): (String, Vec<u8>) = query(
-                &self.client,
-                redis::cmd("EVAL")
-                    .arg(CLAIM)
-                    .arg(1)
-                    .arg(self.key(cursor))
-                    .arg(cursor.previous().ok_or(ThreadError::Missing)?)
-                    .arg(cursor.id())
-                    .arg(ThreadCursor::MAX_BYTES),
-            )
-            .await
-            .map_err(|_| {
-                tracing::warn!("History read failed; requesting full replay");
-                ThreadError::Missing
-            })?;
-            match status.as_str() {
-                "advanced" => Err(ThreadError::Advanced),
-                "busy" => Err(ThreadError::Busy),
-                "ok" => Ok(data),
-                _ => Err(ThreadError::Missing),
-            }
-        })
+    /// Start a new thread with an independent, random ID.
+    pub fn create() -> Self {
+        Self::new(Uuid::new_v4(), None)
     }
 
-    fn commit<'a>(
-        &'a self,
-        cursor: &'a ThreadCursor,
-        data: Option<Vec<u8>>,
-    ) -> BoxFuture<'a, bool> {
-        Box::pin(async move {
-            let data = data.filter(|bytes| {
-                self.budget
-                    .as_ref()
-                    .is_none_or(|budget| bytes.len() as u64 + ENTRY_OVERHEAD <= budget.limit)
-            });
-            let operation = if cursor.previous().is_some() {
-                "continue"
-            } else if data.is_some() {
-                "create"
-            } else {
-                return false;
-            };
-            let mut commit = redis::cmd("EVAL");
-            commit.arg(COMMIT);
-            if let Some(budget) = &self.budget {
-                commit
-                    .arg(3)
-                    .arg(self.key(cursor))
-                    .arg(&budget.index)
-                    .arg(format!("{}:recent", budget.index));
-            } else {
-                commit.arg(1).arg(self.key(cursor));
-            }
-            commit
-                .arg(operation)
-                .arg(cursor.id())
-                .arg(data.unwrap_or_default())
-                .arg(ThreadCursor::TTL_SECONDS);
-            if let Some(budget) = &self.budget {
-                commit.arg(budget.limit).arg(ENTRY_OVERHEAD);
-            }
-            query(&self.client, &commit).await.unwrap_or(false)
-        })
+    /// Validate a previous message ID before using it as a storage key.
+    pub fn continuation(previous: &str) -> Result<Self, ThreadError> {
+        let (thread, step) = previous.split_once('_').ok_or(ThreadError::Missing)?;
+        let thread = Uuid::parse_str(thread).map_err(|_| ThreadError::Missing)?;
+        let step = Uuid::parse_str(step).map_err(|_| ThreadError::Missing)?;
+        if previous != format!("{}_{}", thread.simple(), step.simple()) {
+            return Err(ThreadError::Missing);
+        }
+        Ok(Self::new(thread, Some(previous.to_owned())))
     }
 
-    fn release<'a>(&'a self, cursor: &'a ThreadCursor) -> BoxFuture<'a, ()> {
-        Box::pin(async move { release(&self.client, &self.key(cursor), cursor.id()).await })
+    /// Stable identifier for the sequence of turns within this principal's scope.
+    pub fn thread_id(&self) -> String {
+        self.thread.simple().to_string()
+    }
+
+    /// Unique claim owner and prospective head of this thread.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// Cursor being consumed, absent when creating a thread.
+    pub fn previous(&self) -> Option<&str> {
+        self.previous.as_deref()
     }
 }
 
-async fn release(client: &redis::Client, key: &str, id: &str) {
-    let _: Result<bool> = query(
-        client,
-        redis::cmd("EVAL").arg(RELEASE).arg(1).arg(key).arg(id),
-    )
-    .await;
+/// History for one authenticated principal. A trusted gateway can install an
+/// `Arc<dyn ThreadStore>` in request extensions for the Messages endpoint.
+pub trait ThreadStore: Send + Sync {
+    /// Exclusively claim an unexpired head and load its bounded compressed bytes.
+    /// On error no claim should remain. Never trust a client-supplied storage key.
+    fn claim<'a>(&'a self, cursor: &'a ThreadCursor)
+    -> BoxFuture<'a, Result<Vec<u8>, ThreadError>>;
+
+    /// Atomically publish a new head, checking ownership on continuation. An
+    /// absent snapshot spends the claim without publishing a successor.
+    fn commit<'a>(&'a self, cursor: &'a ThreadCursor, data: Option<Vec<u8>>)
+    -> BoxFuture<'a, bool>;
+
+    /// Release only this cursor's claim after a failed or interrupted request.
+    fn release<'a>(&'a self, cursor: &'a ThreadCursor) -> BoxFuture<'a, ()>;
+}
+
+pub(super) struct Turn {
+    store: Arc<dyn ThreadStore>,
+    cursor: ThreadCursor,
+    claimed: bool,
+}
+
+impl Turn {
+    pub fn create(store: Arc<dyn ThreadStore>) -> Self {
+        Self {
+            store,
+            cursor: ThreadCursor::create(),
+            claimed: false,
+        }
+    }
+
+    pub async fn resume<T: DeserializeOwned + Send + 'static>(
+        store: Arc<dyn ThreadStore>,
+        previous: &str,
+    ) -> Result<(Self, T), ThreadError> {
+        let mut turn = Self {
+            store,
+            cursor: ThreadCursor::continuation(previous)?,
+            // A disconnect can also happen while fetching a claimed snapshot.
+            claimed: true,
+        };
+        let data = match turn.store.claim(&turn.cursor).await {
+            Ok(data) => data,
+            Err(error) => {
+                turn.claimed = false;
+                return Err(error);
+            }
+        };
+        match tokio::task::spawn_blocking(move || decode(&data)).await {
+            Ok(Ok(history)) => Ok((turn, history)),
+            _ => {
+                turn.release().await;
+                Err(ThreadError::Missing)
+            }
+        }
+    }
+
+    pub fn id(&self) -> &str {
+        self.cursor.id()
+    }
+
+    pub async fn commit<T: Serialize + Send + 'static>(mut self, history: T) {
+        // Once inference succeeds the old cursor is spent, even on a cache failure.
+        self.claimed = false;
+        let data = match tokio::task::spawn_blocking(move || encode(&history)).await {
+            Ok(Ok(data)) => Some(data),
+            _ => {
+                tracing::warn!("History snapshot too large or could not be encoded");
+                if self.cursor.previous.is_none() {
+                    return;
+                }
+                None
+            }
+        };
+        if !self.store.commit(&self.cursor, data).await {
+            tracing::warn!("History snapshot not saved; next turn will require full replay");
+        }
+    }
+
+    pub async fn release(mut self) {
+        if self.claimed {
+            self.store.release(&self.cursor).await;
+            self.claimed = false;
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        // If the runtime stops before cleanup, the claim expires with the snapshot.
+        if self.claimed
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            let (store, cursor) = (self.store.clone(), self.cursor.clone());
+            runtime.spawn(async move { store.release(&cursor).await });
+        }
+    }
+}
+
+fn encode(history: &impl Serialize) -> Result<Vec<u8>> {
+    let json = serde_json::to_vec(history)?;
+    ensure!(
+        json.len() <= ThreadCursor::MAX_BYTES,
+        "History exceeds the size limit"
+    );
+    let data = zstd::bulk::compress(&json, 3)?;
+    ensure!(
+        data.len() <= ThreadCursor::MAX_BYTES,
+        "Compressed history exceeds the size limit"
+    );
+    Ok(data)
+}
+
+fn decode<T: DeserializeOwned>(data: &[u8]) -> Result<T> {
+    let size = zstd::zstd_safe::get_frame_content_size(data)
+        .ok()
+        .flatten()
+        .context("Missing history frame size")?;
+    ensure!(
+        size <= ThreadCursor::MAX_BYTES as u64,
+        "History exceeds the size limit"
+    );
+    let json = zstd::bulk::decompress(data, size as usize)?;
+    Ok(serde_json::from_slice(&json)?)
 }

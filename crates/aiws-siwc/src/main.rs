@@ -18,13 +18,6 @@ enum Command {
     /// Set AIWS_SIWC_HOST_ID in the process environment to this host's stable
     /// UUIDv4, with or without the urn:uuid: prefix. No app state is written.
     Login,
-    /// Import credentials and select the active OAuth registration in Redis.
-    ///
-    /// Pipe JSON from aiws-siwc login: aiws-siwc login | aiws-siwc redis. The command reads the
-    /// Redis URL from REDIS_URL (or KV_URL as a fallback) in the process environment.
-    /// Existing refresh tokens are not overwritten. Restart servers to use a new selection.
-    #[cfg(unix)]
-    Redis,
     /// Serve /v1/responses, /v1/chat/completions, and /v1/messages over HTTP.
     ///
     /// Invocation logs include the source IP, endpoint, model, and reasoning effort.
@@ -34,9 +27,8 @@ enum Command {
     /// Clients send it as an Authorization bearer token or, for /v1/messages,
     /// in x-api-key, unless --dangerously-disable-client-auth is used.
     ///
-    /// For automatic refresh, set REDIS_URL and import a session with
-    /// aiws-siwc login | aiws-siwc redis. The rotating refresh token is saved in Redis;
-    /// access tokens stay in memory. Set AIWS_SIWC_ACCESS_TOKEN to use manual mode instead.
+    /// Set AIWS_SIWC_ACCESS_TOKEN to the upstream access token. Restart with a
+    /// fresh token when it expires. Standalone requests must include the full history.
     #[cfg(unix)]
     Serve {
         /// IP address to bind.
@@ -55,8 +47,6 @@ enum Command {
 async fn main() -> ExitCode {
     let result = match Cli::parse().command {
         Command::Login => aiws_siwc::login().await,
-        #[cfg(unix)]
-        Command::Redis => aiws_siwc::seed_redis().await,
         #[cfg(unix)]
         Command::Serve {
             address,
@@ -80,7 +70,7 @@ async fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            // OAuth and storage errors can contain credentials. Print only the context.
+            // OAuth errors can contain credentials. Print only the context.
             eprintln!("aiws-siwc: {error}");
             ExitCode::FAILURE
         }

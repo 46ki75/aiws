@@ -1,6 +1,7 @@
 use tokio::sync::mpsc;
 
 use super::*;
+use crate::proxy::history::tests::TestHistory;
 
 fn create() -> Value {
     let mut body = input();
@@ -38,8 +39,8 @@ async fn rejected(proxy: &MockProxy, body: &Value, code: &str) -> Result<Value> 
 
 #[tokio::test]
 async fn rejects_invalid_threads_before_inference() -> Result<()> {
-    // No Redis operation is needed for malformed or unknown cursors.
-    let proxy = MockProxy::start_with_history(Router::new(), "redis://127.0.0.1:0").await?;
+    let proxy =
+        MockProxy::start_with_history(Router::new(), Arc::new(TestHistory::default())).await?;
     for thread in [
         json!({"type":"continue"}),
         json!({"type":"continue","previous_message_id":""}),
@@ -66,15 +67,8 @@ async fn rejects_invalid_threads_before_inference() -> Result<()> {
 
 #[tokio::test]
 async fn unavailable_storage_preserves_the_reply_and_requests_full_replay() -> Result<()> {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let url = format!("redis://{}", listener.local_addr()?);
-    let unavailable = tokio::spawn(async move {
-        while let Ok((socket, _)) = listener.accept().await {
-            drop(socket);
-        }
-    });
     let app = Router::new().route(RESPONSES, post(|| async { upstream(&[completion()]) }));
-    let proxy = MockProxy::start_with_history(app, &url).await?;
+    let proxy = MockProxy::start_with_history(app, Arc::new(TestHistory::unavailable())).await?;
     let reply = post_thread(&proxy, &create())
         .send()
         .await?
@@ -84,12 +78,10 @@ async fn unavailable_storage_preserves_the_reply_and_requests_full_replay() -> R
     assert_eq!(reply["content"][0]["text"], "héllo");
     let next = continuation(reply["id"].as_str().expect("threaded reply"));
     rejected(&proxy, &next, "thread_not_found").await?;
-    unavailable.abort();
     Ok(())
 }
 
 #[tokio::test]
-#[ignore = "requires a test Redis database at AIWS_SIWC_TEST_REDIS_URL"]
 async fn replays_tools_and_text_across_streamed_and_buffered_turns() -> Result<()> {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let app = Router::new().route(
@@ -105,9 +97,9 @@ async fn replays_tools_and_text_across_streamed_and_buffered_turns() -> Result<(
             }
         }),
     );
-    let url = std::env::var("AIWS_SIWC_TEST_REDIS_URL")?;
-    let proxy = MockProxy::start_with_history(app.clone(), &url).await?;
-    let peer = MockProxy::start_with_history(app, &url).await?;
+    let history = Arc::new(TestHistory::default());
+    let proxy = MockProxy::start_with_history(app.clone(), history.clone()).await?;
+    let peer = MockProxy::start_with_history(app, history).await?;
     let mut body = create();
     body["stream"] = json!(true);
     body["system"] = json!("Instructions");
@@ -183,7 +175,6 @@ async fn replays_tools_and_text_across_streamed_and_buffered_turns() -> Result<(
 }
 
 #[tokio::test]
-#[ignore = "requires a test Redis database at AIWS_SIWC_TEST_REDIS_URL"]
 async fn failed_continuations_leave_the_previous_message_retryable() -> Result<()> {
     let finish = Arc::new(Notify::new());
     let signal = finish.clone();
@@ -213,8 +204,7 @@ async fn failed_continuations_leave_the_previous_message_retryable() -> Result<(
             }
         }),
     );
-    let proxy =
-        MockProxy::start_with_history(app, &std::env::var("AIWS_SIWC_TEST_REDIS_URL")?).await?;
+    let proxy = MockProxy::start_with_history(app, Arc::new(TestHistory::default())).await?;
     let first = post_thread(&proxy, &create())
         .send()
         .await?

@@ -9,8 +9,10 @@ use std::{
 };
 
 const MANUAL: (&str, &str) = ("AIWS_SIWC_ACCESS_TOKEN", "synthetic-upstream-token");
-const INVALID_URL: &str = "https://not-a-redis-url.invalid";
-const URL_ERROR: &str = "REDIS_URL must be a redis:// or rediss:// URL";
+const PROXY_KEY: (&str, &str) = (
+    "AIWS_SIWC_PROXY_TOKEN",
+    "synthetic-proxy-key-0123456789abcdef",
+);
 
 #[test]
 fn serve_exits_before_binding_without_proxy_api_key() -> anyhow::Result<()> {
@@ -27,26 +29,22 @@ fn serve_rejects_disabling_client_auth_on_a_wildcard_address() -> anyhow::Result
 }
 
 #[test]
-fn standalone_serve_uses_redis_url() -> anyhow::Result<()> {
-    assert_startup_fails(
-        &[],
-        &[
-            (
-                "AIWS_SIWC_PROXY_TOKEN",
-                "synthetic-proxy-key-0123456789abcdef",
-            ),
-            ("REDIS_URL", INVALID_URL),
-        ],
-        URL_ERROR,
-    )
+fn serve_requires_an_upstream_access_token_even_on_loopback() -> anyhow::Result<()> {
+    let error = "AIWS_SIWC_ACCESS_TOKEN is required";
+    assert_startup_fails(&[], &[PROXY_KEY], error)?;
+    assert_startup_fails(&["--dangerously-disable-client-auth"], &[], error)
 }
 
 #[test]
-fn shared_history_requires_a_redis_url_even_with_a_manual_token() -> anyhow::Result<()> {
-    let args = &["--dangerously-disable-client-auth"];
-    let shared = ("AIWS_SIWC_HISTORY_USE_SHARED_REDIS", "true");
-    assert_startup_fails(args, &[MANUAL, shared], "REDIS_URL or KV_URL")?;
-    assert_startup_fails(args, &[MANUAL, shared, ("KV_URL", INVALID_URL)], URL_ERROR)
+fn serve_rejects_empty_or_malformed_access_tokens() -> anyhow::Result<()> {
+    for token in ["", "   ", "two tokens", "bad\nheader"] {
+        assert_startup_fails(
+            &[],
+            &[PROXY_KEY, ("AIWS_SIWC_ACCESS_TOKEN", token)],
+            "AIWS_SIWC_ACCESS_TOKEN is invalid",
+        )?;
+    }
+    Ok(())
 }
 
 fn assert_startup_fails(

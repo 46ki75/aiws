@@ -22,16 +22,18 @@ impl MockProxy {
         Self::start_with_auth(upstream_app, ClientAuth::ApiKey(key), None).await
     }
 
-    pub(super) async fn start_with_history(upstream_app: Router, url: &str) -> Result<Self> {
+    pub(super) async fn start_with_history(
+        upstream_app: Router,
+        history: Arc<dyn history::ThreadStore>,
+    ) -> Result<Self> {
         let auth = ClientAuth::ApiKey(ProxyKey::new(Some(PROXY_SECRET.into()))?);
-        let history = history::Store::new(url, &auth)?;
         Self::start_with_auth(upstream_app, auth, Some(history)).await
     }
 
     async fn start_with_auth(
         upstream_app: Router,
         auth: ClientAuth,
-        history: Option<history::Store>,
+        history: Option<Arc<dyn history::ThreadStore>>,
     ) -> Result<Self> {
         let upstream_listener = bind_tcp((Ipv4Addr::LOCALHOST, 0).into()).await?;
         let upstream = Url::parse(&format!("http://{}{PATH}", upstream_listener.local_addr()?))?;
@@ -52,8 +54,11 @@ impl MockProxy {
             tasks: [
                 tokio::spawn(async move { axum::serve(upstream_listener, upstream_app).await }),
                 tokio::spawn(async move {
-                    let service = router(proxy, auth, history)
-                        .into_make_service_with_connect_info::<SocketAddr>();
+                    let mut app = router(proxy, auth);
+                    if let Some(history) = history {
+                        app = app.layer(axum::Extension(history));
+                    }
+                    let service = app.into_make_service_with_connect_info::<SocketAddr>();
                     axum::serve(listener, service).await
                 }),
             ],

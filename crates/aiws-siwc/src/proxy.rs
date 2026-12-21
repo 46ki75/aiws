@@ -23,8 +23,8 @@ use subtle::ConstantTimeEq;
 use tokio::signal::unix::{SignalKind, signal};
 use url::Url;
 
+pub use auth::oauth;
 use auth::{Authorization, Failure};
-pub use auth::{oauth, seed_redis};
 
 const PATH: &str = "/v1/responses";
 const REQUEST_ID: &str = "x-request-id";
@@ -35,7 +35,6 @@ pub(crate) mod history;
 mod input;
 mod messages;
 mod output;
-mod redis_store;
 #[cfg(test)]
 mod tests;
 
@@ -89,53 +88,32 @@ pub struct InferenceProxy {
 }
 
 impl InferenceProxy {
-    /// Loads standalone settings from the environment and requires a downstream API key.
+    /// Loads `AIWS_SIWC_ACCESS_TOKEN` and the downstream `AIWS_SIWC_PROXY_TOKEN`.
     pub async fn from_env() -> Result<Self> {
         let key = ProxyKey::new(std::env::var("AIWS_SIWC_PROXY_TOKEN").ok())?;
-        Self::configured(ClientAuth::ApiKey(key)).await
+        Self::new(Authorization::from_env()?, ClientAuth::ApiKey(key))
     }
 
     /// Requires [`GatewayAuthorized`] on every request. If the host supplies no
-    /// upstream token, load upstream credentials from the process environment.
+    /// upstream token, use `AIWS_SIWC_ACCESS_TOKEN` from the process environment.
     pub async fn for_gateway(access_token: Option<&str>) -> Result<Self> {
-        match access_token {
-            Some(token) => Self::new(
-                Authorization::from_access_token(token)?,
-                ClientAuth::Gateway,
-                None,
-            ),
-            None => Self::configured(ClientAuth::Gateway).await,
-        }
+        let authorization = match access_token {
+            Some(token) => Authorization::from_access_token(token)?,
+            None => Authorization::from_env()?,
+        };
+        Self::new(authorization, ClientAuth::Gateway)
     }
 
     /// Follow shared OAuth credentials, rechecking the active grant once per active minute.
     /// The host must authenticate each request before setting `GatewayAuthorized`.
     pub fn for_gateway_store(store: impl oauth::OAuthStore + 'static) -> Result<Self> {
-        Self::new(
-            Authorization::for_gateway(store)?,
-            ClientAuth::Gateway,
-            None,
-        )
+        Self::new(Authorization::for_gateway(store)?, ClientAuth::Gateway)
     }
 
-    async fn configured(client_auth: ClientAuth) -> Result<Self> {
-        let settings = auth::load_process_settings(&history::SETTINGS)?;
-        let history = history::Store::from_settings(&settings, &client_auth)?;
-        Self::new(
-            Authorization::from_settings(settings).await?,
-            client_auth,
-            history,
-        )
-    }
-
-    fn new(
-        authorization: Authorization,
-        client_auth: ClientAuth,
-        history: Option<history::Store>,
-    ) -> Result<Self> {
+    fn new(authorization: Authorization, client_auth: ClientAuth) -> Result<Self> {
         let proxy = Proxy::new(authorization.clone())?;
         Ok(Self {
-            router: router(proxy, client_auth, history),
+            router: router(proxy, client_auth),
             authorization,
         })
     }
@@ -167,7 +145,7 @@ pub async fn serve(address: SocketAddr, disable_client_auth: bool) -> Result<()>
         "--dangerously-disable-client-auth requires a loopback address"
     );
     let proxy = if disable_client_auth {
-        InferenceProxy::configured(ClientAuth::LoopbackWithoutKey).await?
+        InferenceProxy::new(Authorization::from_env()?, ClientAuth::LoopbackWithoutKey)?
     } else {
         InferenceProxy::from_env().await?
     };
@@ -297,16 +275,11 @@ fn authentication_error(messages: bool, message: &str) -> Response {
     }
 }
 
-fn router(proxy: Proxy, auth: ClientAuth, history: Option<history::Store>) -> Router {
-    let mut messages = messages::router();
-    if let Some(store) = history {
-        let store: Arc<dyn history::ThreadStore> = Arc::new(store);
-        messages = messages.layer(axum::Extension(store));
-    }
+fn router(proxy: Proxy, auth: ClientAuth) -> Router {
     Router::new()
         .route(PATH, post(responses))
         .merge(chat::router())
-        .merge(messages)
+        .merge(messages::router())
         .route_layer(middleware::from_fn_with_state(auth, authorize_client))
         .with_state(Arc::new(proxy))
 }

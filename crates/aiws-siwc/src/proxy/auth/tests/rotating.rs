@@ -144,7 +144,7 @@ async fn recheck(auth: &Authorization) {
         panic!("expected rotating authorization")
     };
     let mut session = session.lock().await;
-    session.reload_at = Some(Instant::now());
+    session.reload_at = Instant::now();
     session.retry_at = Instant::now();
 }
 
@@ -182,6 +182,71 @@ async fn warm_worker_picks_up_a_login_and_expired_grants_rotate_once_across_work
     let cold = store.worker(&endpoint).await?;
     assert_eq!(cold.header(None).await.expect("shared"), "Bearer fresh");
     assert_eq!(endpoint.remaining().await, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn temporary_failure_backs_off_without_consuming_the_grant() -> Result<()> {
+    let store = Shared::default();
+    store.replace(INITIAL, None).await;
+    let endpoint = MockEndpoint::start(
+        CLIENT,
+        [
+            Step::error(
+                INITIAL,
+                StatusCode::SERVICE_UNAVAILABLE,
+                "temporarily_unavailable",
+            ),
+            Step::success(INITIAL, "fresh", "rotated"),
+        ],
+    )
+    .await?;
+    let worker = store.worker(&endpoint).await?;
+    assert_eq!(worker.header(None).await, Err(Failure::Unavailable));
+    assert_eq!(worker.header(None).await, Err(Failure::Unavailable));
+    assert_eq!(endpoint.remaining().await, 1);
+    assert!(store.0.lock().await.owner.is_none());
+    tokio::time::pause();
+    tokio::time::advance(RETRY_DELAY).await;
+    tokio::time::resume();
+    assert_eq!(worker.header(None).await.expect("retry"), "Bearer fresh");
+    assert_eq!(store.0.lock().await.refresh, "rotated");
+    Ok(())
+}
+
+#[tokio::test]
+async fn host_finishes_rotation_after_the_caller_disconnects() -> Result<()> {
+    let store = Shared::default();
+    store.replace(INITIAL, None).await;
+    let arrived = Arc::new(Notify::new());
+    let resume = Arc::new(Notify::new());
+    let mut step = Step::success(INITIAL, "fresh", "rotated");
+    step.pause = Some((arrived.clone(), resume.clone()));
+    let endpoint = MockEndpoint::start(CLIENT, [step]).await?;
+    let auth = store.worker(&endpoint).await?;
+    let other = store.worker(&endpoint).await?;
+    let (scheduled, mut tasks) = tokio::sync::mpsc::unbounded_channel();
+    let spawner = RefreshSpawner::new(move |task| {
+        let _ = scheduled.send(task);
+    });
+    let caller = tokio::spawn({
+        let auth = auth.clone();
+        async move { auth.header(Some(&spawner)).await }
+    });
+    let task = timeout(Duration::from_secs(2), tasks.recv())
+        .await?
+        .context("Refresh must be handed off to the host")?;
+    let refresh = tokio::spawn(task);
+    timeout(Duration::from_secs(2), arrived.notified()).await?;
+    assert_eq!(other.header(None).await, Err(Failure::RefreshInProgress));
+    caller.abort();
+    let _ = caller.await;
+    resume.notify_one();
+    timeout(Duration::from_secs(2), refresh).await??;
+    auth.close().await?;
+    assert_eq!(store.0.lock().await.refresh, "rotated");
+    recheck(&other).await;
+    assert_eq!(other.header(None).await.expect("shared"), "Bearer fresh");
     Ok(())
 }
 
@@ -262,6 +327,21 @@ async fn resuming_a_lost_claim_after_the_cache_deadline_uses_the_new_token() -> 
     let header = auth.header(None).await;
     assert_eq!(store.0.lock().await.revision, owner.to_string());
     assert_eq!(header.expect("already committed"), "Bearer fresh");
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_replacement_leaves_the_claim_unresolved() -> Result<()> {
+    let store = Shared::default();
+    store.replace(INITIAL, None).await;
+    let mut step = Step::success(INITIAL, "access", "rotated");
+    step.body = json!({"access_token":"missing-replacement"});
+    let endpoint = MockEndpoint::start(CLIENT, [step]).await?;
+    let auth = store.worker(&endpoint).await?;
+    assert_eq!(auth.header(None).await, Err(Failure::RefreshUncertain));
+    let other = store.worker(&endpoint).await?;
+    assert_eq!(other.header(None).await, Err(Failure::RefreshInProgress));
+    assert!(store.0.lock().await.owner.is_some());
     Ok(())
 }
 

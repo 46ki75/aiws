@@ -16,7 +16,7 @@ fn lambda_requires_upstream_credentials_and_does_not_load_dotenv() -> anyhow::Re
     assert!(output.stdout.is_empty());
     let error = String::from_utf8(output.stderr)?;
     assert!(
-        error.contains("AIWS_SIWC_ACCESS_TOKEN for manual mode"),
+        error.contains("AIWS_SIWC_ACCESS_TOKEN is required"),
         "unexpected startup error: {error}"
     );
     Ok(())
