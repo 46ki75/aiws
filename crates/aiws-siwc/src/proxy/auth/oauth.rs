@@ -95,8 +95,9 @@ pub enum Update {
 pub trait OAuthStore: Send + Sync {
     /// Read the active grant, without claiming it.
     fn load(&self) -> BoxFuture<'_, Result<Grant>>;
-    /// Read the grant for a deployment probe. Stores that omit secrets during
-    /// normal reads should also check that renewal credentials are present.
+    /// Read the grant for a deployment probe. Gateway stores must return a
+    /// strongly consistent revision, report unresolved claims as `Busy`, and
+    /// verify that renewal credentials are present before returning `Active`.
     fn probe(&self) -> BoxFuture<'_, Result<Grant>> {
         self.load()
     }

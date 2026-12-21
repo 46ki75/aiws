@@ -114,13 +114,31 @@ impl Authorization {
         let Mode::Refresh(session) = &self.0 else {
             return true;
         };
-        let session = session.lock().await;
-        if session.closed || session.pending.is_some() {
+        let mut session = session.lock().await;
+        if session.closed {
             return false;
         }
         match session.store.probe().await {
-            Ok(Grant::Manual(token)) => bearer_header(&token).is_ok(),
-            Ok(Grant::Active(_, access)) => access.is_none_or(|value| value.cached().is_ok()),
+            Ok(Grant::Manual(token)) => session.pending.is_none() && bearer_header(&token).is_ok(),
+            Ok(Grant::Active(attempt, access)) => {
+                if access.is_some_and(|value| value.cached().is_err()) {
+                    return false;
+                }
+                if let Some((owner, _)) = &session.pending {
+                    // Only gateway stores report an authoritative, unclaimed
+                    // revision. It either confirms our write or fences it out.
+                    if session.reload_at.is_none() {
+                        return false;
+                    }
+                    if attempt.version != owner.to_string() {
+                        let now = Instant::now();
+                        session.reload_at = Some(now);
+                        session.retry_at = now;
+                    }
+                    session.pending = None;
+                }
+                true
+            }
             Ok(Grant::Busy | Grant::Revoked) | Err(_) => false,
         }
     }

@@ -15,6 +15,7 @@ struct State {
     access: Option<Access>,
     owner: Option<Uuid>,
     lost_claim: bool,
+    fail_commit: bool,
     lost_commit: bool,
     slow_commit: bool,
     replace_before_claim: bool,
@@ -102,6 +103,9 @@ impl OAuthStore for Shared {
             let mut state = self.0.lock().await;
             if state.owner != Some(owner) {
                 return Ok(state.revision == owner.to_string());
+            }
+            if std::mem::take(&mut state.fail_commit) {
+                bail!("commit did not reach storage");
             }
             match update {
                 Update::Rotate(token, access) => {
@@ -198,6 +202,47 @@ async fn lost_claim_and_commit_replies_do_not_repeat_the_exchange() -> Result<()
     assert_eq!(store.0.lock().await.revision, owner.to_string());
     assert_eq!(auth.header(None).await.expect("committed"), "Bearer fresh");
     assert_eq!(endpoint.remaining().await, 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn release_probe_recognizes_confirmed_or_superseded_pending_commits() -> Result<()> {
+    for recovered in [true, false] {
+        let store = Shared::default();
+        store.replace(INITIAL, None).await;
+        store.0.lock().await.lost_commit = true;
+        let endpoint =
+            MockEndpoint::start(CLIENT, [Step::success(INITIAL, "fresh", "rotated")]).await?;
+        let worker = store.worker(&endpoint).await?;
+        assert_eq!(worker.header(None).await, Err(Failure::Storage));
+        let expected = if recovered {
+            store.replace("new-session", Some("new-login")).await;
+            "Bearer new-login"
+        } else {
+            "Bearer fresh"
+        };
+        let revision = store.0.lock().await.revision.clone();
+        assert!(worker.ready().await, "recovered={recovered}");
+        assert_eq!(worker.header(None).await.expect("ready"), expected);
+        assert_eq!(store.0.lock().await.revision, revision);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn release_probe_does_not_flush_or_discard_an_unresolved_commit() -> Result<()> {
+    let store = Shared::default();
+    store.replace(INITIAL, None).await;
+    store.0.lock().await.fail_commit = true;
+    let endpoint =
+        MockEndpoint::start(CLIENT, [Step::success(INITIAL, "fresh", "rotated")]).await?;
+    let worker = store.worker(&endpoint).await?;
+    assert_eq!(worker.header(None).await, Err(Failure::Storage));
+    let owner = store.0.lock().await.owner.expect("still claimed");
+    assert!(!worker.ready().await);
+    assert_eq!(store.0.lock().await.owner, Some(owner));
+    assert_eq!(worker.header(None).await.expect("resumed"), "Bearer fresh");
+    assert_eq!(store.0.lock().await.revision, owner.to_string());
     Ok(())
 }
 
