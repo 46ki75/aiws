@@ -1,9 +1,9 @@
-//! Sign in with ChatGPT and serve streaming Responses over HTTP.
+//! Browser sign-in with ChatGPT and streaming inference for API Gateway.
 
 use std::{
     env,
     io::{self, Write},
-    net::{Ipv4Addr, SocketAddr},
+    net::Ipv4Addr,
     sync::Arc,
     time::Duration,
 };
@@ -45,7 +45,7 @@ mod tests;
 pub use proxy::{
     GatewayAuthorized, InferenceProxy, RefreshSpawner,
     history::{ThreadCursor, ThreadError, ThreadStore},
-    oauth, serve,
+    oauth,
 };
 
 #[derive(Serialize)]
@@ -104,10 +104,10 @@ fn parse_host_id(value: &str) -> Result<Uuid> {
         .context("AIWS_SIWC_HOST_ID must be a UUIDv4, with or without the urn:uuid: prefix")
 }
 
-async fn bind_tcp(address: SocketAddr) -> Result<TcpListener> {
-    TcpListener::bind(address)
+async fn bind_loopback() -> Result<TcpListener> {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
         .await
-        .with_context(|| format!("Cannot listen on {address}"))
+        .context("Cannot listen on the loopback interface")
 }
 
 async fn sign_in<C, F>(
@@ -124,7 +124,7 @@ where
         .await
         .context("Cannot load OpenAI's OpenID configuration and signing keys")?;
 
-    let listener = bind_tcp(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
+    let listener = bind_loopback().await?;
     let callback = Url::parse(&format!("http://{}{CALLBACK_PATH}", listener.local_addr()?))?;
     let redirect_uri = RedirectUrl::from_url(callback.clone());
 

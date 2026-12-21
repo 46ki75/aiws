@@ -1,26 +1,19 @@
-//! A single-user streaming Responses proxy over HTTP.
+//! Streaming inference routes for requests authenticated by API Gateway.
 
-use std::{
-    convert::Infallible,
-    net::{IpAddr, SocketAddr},
-    sync::Arc,
-    time::Duration,
-};
+use std::{convert::Infallible, net::IpAddr, sync::Arc, time::Duration};
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{ConnectInfo, FromRequestParts, Request, State, rejection::JsonRejection},
-    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts, uri::Authority},
+    extract::{FromRequestParts, Request, State, rejection::JsonRejection},
+    http::{HeaderMap, HeaderValue, StatusCode, header, request::Parts},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::post,
 };
 use futures_util::future::BoxFuture;
 use serde_json::{Map, Value, json};
-use subtle::ConstantTimeEq;
-use tokio::signal::unix::{SignalKind, signal};
 use url::Url;
 
 pub use auth::oauth;
@@ -88,12 +81,6 @@ pub struct InferenceProxy {
 }
 
 impl InferenceProxy {
-    /// Loads `AIWS_SIWC_ACCESS_TOKEN` and the downstream `AIWS_SIWC_PROXY_TOKEN`.
-    pub async fn from_env() -> Result<Self> {
-        let key = ProxyKey::new(std::env::var("AIWS_SIWC_PROXY_TOKEN").ok())?;
-        Self::new(Authorization::from_env()?, ClientAuth::ApiKey(key))
-    }
-
     /// Requires [`GatewayAuthorized`] on every request. If the host supplies no
     /// upstream token, use `AIWS_SIWC_ACCESS_TOKEN` from the process environment.
     pub async fn for_gateway(access_token: Option<&str>) -> Result<Self> {
@@ -101,27 +88,27 @@ impl InferenceProxy {
             Some(token) => Authorization::from_access_token(token)?,
             None => Authorization::from_env()?,
         };
-        Self::new(authorization, ClientAuth::Gateway)
+        Self::new(authorization)
     }
 
     /// Follow shared OAuth credentials, rechecking the active grant once per active minute.
     /// The host must authenticate each request before setting `GatewayAuthorized`.
     pub fn for_gateway_store(store: impl oauth::OAuthStore + 'static) -> Result<Self> {
-        Self::new(Authorization::for_gateway(store)?, ClientAuth::Gateway)
+        Self::new(Authorization::for_gateway(store)?)
     }
 
-    fn new(authorization: Authorization, client_auth: ClientAuth) -> Result<Self> {
+    fn new(authorization: Authorization) -> Result<Self> {
         let proxy = Proxy::new(authorization.clone())?;
         Ok(Self {
-            router: router(proxy, client_auth),
+            router: router(proxy),
             authorization,
         })
     }
 
     /// Returns a router sharing this instance's token cache and refresh state.
     ///
-    /// Invocation logs use `ConnectInfo<SocketAddr>` or, if absent, an `IpAddr`
-    /// request extension supplied by a trusted host.
+    /// Every route requires [`GatewayAuthorized`]. Invocation logs use the
+    /// `IpAddr` request extension supplied by the gateway adapter.
     pub fn router(&self) -> Router {
         self.router.clone()
     }
@@ -138,149 +125,24 @@ impl InferenceProxy {
     }
 }
 
-/// Serves the inference proxy as a standalone HTTP server.
-pub async fn serve(address: SocketAddr, disable_client_auth: bool) -> Result<()> {
-    ensure!(
-        !disable_client_auth || address.ip().is_loopback(),
-        "--dangerously-disable-client-auth requires a loopback address"
-    );
-    let proxy = if disable_client_auth {
-        InferenceProxy::new(Authorization::from_env()?, ClientAuth::LoopbackWithoutKey)?
-    } else {
-        InferenceProxy::from_env().await?
-    };
-    let mut interrupt =
-        signal(SignalKind::interrupt()).context("Cannot register SIGINT handler")?;
-    let mut terminate =
-        signal(SignalKind::terminate()).context("Cannot register SIGTERM handler")?;
-    let listener = super::bind_tcp(address).await?;
-    if disable_client_auth {
-        eprintln!(
-            "Warning: Client authentication is disabled. Other local processes can use this proxy."
-        );
-    } else if !address.ip().is_loopback() {
-        eprintln!(
-            "Non-loopback HTTP is unencrypted. Use a TLS proxy or tunnel on untrusted networks."
-        );
+async fn require_gateway(request: Request, next: Next) -> Response {
+    if request.extensions().get::<GatewayAuthorized>().is_some() {
+        return next.run(request).await;
     }
-    let bound = listener.local_addr()?;
-    eprintln!("Serving POST http://{bound}{PATH}");
-    eprintln!("Serving POST http://{bound}{}", chat::PATH);
-    eprintln!("Serving POST http://{bound}{}", messages::PATH);
-    let service = proxy
-        .router()
-        .into_make_service_with_connect_info::<SocketAddr>();
-    let result = tokio::select! {
-        result = axum::serve(listener, service) => result.context("Responses server failed"),
-        _ = interrupt.recv() => Ok(()),
-        _ = terminate.recv() => Ok(()),
-    };
-    proxy.close().await?;
-    result
-}
-
-#[derive(Clone)]
-enum ClientAuth {
-    Gateway,
-    ApiKey(ProxyKey),
-    LoopbackWithoutKey,
-}
-
-#[derive(Clone)]
-struct ProxyKey(HeaderValue);
-
-impl ProxyKey {
-    fn new(token: Option<String>) -> Result<Self> {
-        let token = token.context(
-            "AIWS_SIWC_PROXY_TOKEN is required; set a separate proxy API key in the process environment",
-        )?;
-        ensure!(
-            token.len() >= 32 && token.bytes().all(|byte| byte.is_ascii_graphic()),
-            "AIWS_SIWC_PROXY_TOKEN must be at least 32 printable ASCII characters without spaces"
-        );
-        let mut token = HeaderValue::from_str(&token).context("Invalid AIWS_SIWC_PROXY_TOKEN")?;
-        token.set_sensitive(true);
-        Ok(Self(token))
-    }
-
-    fn authorizes(&self, headers: &HeaderMap, messages: bool) -> bool {
-        if messages && let Some(key) = headers.get("x-api-key") {
-            return bool::from(key.as_bytes().ct_eq(self.0.as_bytes()));
-        }
-        headers
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split_once(' '))
-            .is_some_and(|(scheme, token)| {
-                scheme.eq_ignore_ascii_case("Bearer")
-                    && bool::from(token.as_bytes().ct_eq(self.0.as_bytes()))
-            })
-    }
-}
-
-fn has_loopback_host(headers: &HeaderMap) -> bool {
-    // A loopback bind alone does not protect against browser DNS rebinding.
-    headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<Authority>().ok())
-        .is_some_and(|authority| {
-            let host = authority.host();
-            host.eq_ignore_ascii_case("localhost")
-                || host
-                    .trim_matches(['[', ']'])
-                    .parse::<IpAddr>()
-                    .is_ok_and(|ip| ip.is_loopback())
-        })
-}
-
-async fn authorize_client(
-    State(auth): State<ClientAuth>,
-    request: Request,
-    next: Next,
-) -> Response {
-    let messages = request.uri().path() == messages::PATH;
-    match auth {
-        ClientAuth::Gateway if request.extensions().get::<GatewayAuthorized>().is_none() => {
-            authentication_error(messages, "Missing API Gateway authorization")
-        }
-        ClientAuth::ApiKey(key) if !key.authorizes(request.headers(), messages) => {
-            let mut response = authentication_error(
-                messages,
-                "Provide the configured proxy API key as a bearer token",
-            );
-            response.headers_mut().insert(
-                header::WWW_AUTHENTICATE,
-                HeaderValue::from_static("Bearer realm=\"aiws-siwc\""),
-            );
-            response
-        }
-        ClientAuth::LoopbackWithoutKey if !has_loopback_host(request.headers()) => {
-            let message = "Expected a loopback Host header";
-            if messages {
-                messages::error(StatusCode::FORBIDDEN, message)
-            } else {
-                api_error(StatusCode::FORBIDDEN, "permission_error", message)
-            }
-        }
-        _ => next.run(request).await,
-    }
-}
-
-fn authentication_error(messages: bool, message: &str) -> Response {
-    if messages {
+    let message = "Missing API Gateway authorization";
+    if request.uri().path() == messages::PATH {
         messages::error(StatusCode::UNAUTHORIZED, message)
     } else {
         api_error(StatusCode::UNAUTHORIZED, "authentication_error", message)
     }
 }
 
-fn router(proxy: Proxy, auth: ClientAuth) -> Router {
+fn router(proxy: Proxy) -> Router {
     Router::new()
         .route(PATH, post(responses))
         .merge(chat::router())
         .merge(messages::router())
-        .route_layer(middleware::from_fn_with_state(auth, authorize_client))
+        .route_layer(middleware::from_fn(require_gateway))
         .with_state(Arc::new(proxy))
 }
 
@@ -293,13 +155,8 @@ impl<S: Sync> FromRequestParts<S> for Invocation {
     type Rejection = Infallible;
 
     async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
-        let source_ip = parts
-            .extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map(|peer| peer.ip())
-            .or_else(|| parts.extensions.get::<IpAddr>().copied());
         Ok(Self {
-            source_ip,
+            source_ip: parts.extensions.get::<IpAddr>().copied(),
             refresh: parts.extensions.get::<RefreshSpawner>().cloned(),
         })
     }

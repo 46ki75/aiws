@@ -1,43 +1,36 @@
-use std::{convert::Infallible, future::ready, net::Ipv4Addr};
+use std::{
+    convert::Infallible,
+    future::ready,
+    net::{Ipv4Addr, SocketAddr},
+};
 
 use futures_util::{StreamExt, stream};
 use tokio::sync::Notify;
 
 use super::*;
-use crate::bind_tcp;
+use crate::bind_loopback;
 
 const FIRST: &str = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n";
 const LAST: &str = "data: {\"type\":\"response.completed\"}\n\n";
-pub(super) const PROXY_SECRET: &str = "test-proxy-secret-0123456789abcdef";
 
 pub(super) struct MockProxy {
-    pub(super) client: reqwest::Client,
+    client: reqwest::Client,
     address: SocketAddr,
     tasks: [tokio::task::JoinHandle<std::io::Result<()>>; 2],
 }
 
 impl MockProxy {
     pub(super) async fn start(upstream_app: Router) -> Result<Self> {
-        let key = ProxyKey::new(Some(PROXY_SECRET.into()))?;
-        Self::start_with_auth(upstream_app, ClientAuth::ApiKey(key), None).await
+        Self::start_with_history(upstream_app, None).await
     }
 
     pub(super) async fn start_with_history(
         upstream_app: Router,
-        history: Arc<dyn history::ThreadStore>,
-    ) -> Result<Self> {
-        let auth = ClientAuth::ApiKey(ProxyKey::new(Some(PROXY_SECRET.into()))?);
-        Self::start_with_auth(upstream_app, auth, Some(history)).await
-    }
-
-    async fn start_with_auth(
-        upstream_app: Router,
-        auth: ClientAuth,
         history: Option<Arc<dyn history::ThreadStore>>,
     ) -> Result<Self> {
-        let upstream_listener = bind_tcp((Ipv4Addr::LOCALHOST, 0).into()).await?;
+        let upstream_listener = bind_loopback().await?;
         let upstream = Url::parse(&format!("http://{}{PATH}", upstream_listener.local_addr()?))?;
-        let listener = bind_tcp((Ipv4Addr::LOCALHOST, 0).into()).await?;
+        let listener = bind_loopback().await?;
         let address = listener.local_addr()?;
         let client = reqwest::Client::builder()
             .no_proxy()
@@ -54,25 +47,20 @@ impl MockProxy {
             tasks: [
                 tokio::spawn(async move { axum::serve(upstream_listener, upstream_app).await }),
                 tokio::spawn(async move {
-                    let mut app = router(proxy, auth);
+                    let mut app = router(proxy)
+                        .layer(axum::Extension(GatewayAuthorized))
+                        .layer(axum::Extension(IpAddr::V4(Ipv4Addr::LOCALHOST)));
                     if let Some(history) = history {
                         app = app.layer(axum::Extension(history));
                     }
-                    let service = app.into_make_service_with_connect_info::<SocketAddr>();
-                    axum::serve(listener, service).await
+                    axum::serve(listener, app).await
                 }),
             ],
         })
     }
 
-    pub(super) fn endpoint(&self, path: &str) -> String {
-        format!("http://{}{path}", self.address)
-    }
-
     pub(super) fn post(&self, path: &str) -> reqwest::RequestBuilder {
-        self.client
-            .post(self.endpoint(path))
-            .bearer_auth(PROXY_SECRET)
+        self.client.post(format!("http://{}{path}", self.address))
     }
 }
 
@@ -300,60 +288,5 @@ async fn adapters_decode_responses_sse_without_a_content_type() -> Result<()> {
     assert!(body.contains("event: message_start"));
     assert!(body.contains(r#""text":"hello""#));
     assert!(body.contains("event: message_stop"));
-    Ok(())
-}
-
-#[tokio::test]
-async fn loopback_escape_hatch_accepts_all_routes_without_a_key() -> Result<()> {
-    let upstream = Router::new().route(
-        PATH,
-        post(|headers: HeaderMap| async move {
-            assert_eq!(headers[header::AUTHORIZATION], "Bearer test-token");
-            StatusCode::TOO_MANY_REQUESTS
-        }),
-    );
-    let proxy = MockProxy::start_with_auth(upstream, ClientAuth::LoopbackWithoutKey, None).await?;
-    for (path, body) in [
-        (PATH, json!({"model":"test-model","input":[]})),
-        (
-            messages::PATH,
-            json!({"model":"test-model","max_tokens":256,"messages":[{"role":"user","content":"Hi"}]}),
-        ),
-        (
-            chat::PATH,
-            json!({"model":"test-model","messages":[{"role":"user","content":"Hi"}]}),
-        ),
-    ] {
-        let request = || proxy.client.post(proxy.endpoint(path)).json(&body);
-        assert_eq!(
-            request().send().await?.status(),
-            StatusCode::TOO_MANY_REQUESTS
-        );
-        let rejected = request()
-            .header(header::HOST, "other.example")
-            .send()
-            .await?;
-        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn all_routes_reject_missing_and_incorrect_keys() -> Result<()> {
-    let proxy = MockProxy::start(Router::new()).await?;
-    for path in [PATH, chat::PATH, messages::PATH] {
-        for token in [None, Some("wrong-key")] {
-            let mut request = proxy.client.post(proxy.endpoint(path)).json(&json!({}));
-            if let Some(token) = token {
-                request = request.bearer_auth(token);
-            }
-            let response = request.send().await?;
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-            assert_eq!(
-                response.headers()[header::WWW_AUTHENTICATE],
-                "Bearer realm=\"aiws-siwc\""
-            );
-        }
-    }
     Ok(())
 }

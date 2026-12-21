@@ -183,6 +183,27 @@ async fn each_gateway_credential_alone_reaches_input_validation_on_its_routes() 
 }
 
 #[tokio::test]
+async fn raw_headers_cannot_authorize_the_proxy_without_gateway_context() -> Result<()> {
+    let proxy = aiws_siwc::InferenceProxy::for_gateway(Some("upstream")).await?;
+    for path in ["/v1/responses", "/v1/messages", "/v1/chat/completions"] {
+        let request = AxumRequest::post(path)
+            .header(header::HOST, "localhost")
+            .header(header::AUTHORIZATION, "Bearer synthetic-key")
+            .header("x-api-key", "synthetic-key")
+            .body(Body::empty())?;
+        let response = proxy.router().oneshot(request).await?;
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{path}");
+        let body = axum::body::to_bytes(response.into_body(), 4096).await?;
+        let error: Value = serde_json::from_slice(&body)?;
+        assert_eq!(error["error"]["type"], "authentication_error");
+        if path == "/v1/messages" {
+            assert_eq!(error["type"], "error");
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn headers_cannot_replace_the_gateway_key_id() -> Result<()> {
     let proxy = aiws_siwc::InferenceProxy::for_gateway(Some("upstream")).await?;
     for (route, id) in [

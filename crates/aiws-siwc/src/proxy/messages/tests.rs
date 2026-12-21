@@ -7,10 +7,7 @@ use futures_util::{StreamExt, stream};
 use tokio::sync::Notify;
 
 use super::{
-    super::{
-        PATH as RESPONSES,
-        tests::{MockProxy, PROXY_SECRET},
-    },
+    super::{PATH as RESPONSES, tests::MockProxy},
     *,
 };
 
@@ -129,7 +126,7 @@ fn upstream(events: &[Value]) -> Response {
 }
 
 #[tokio::test]
-async fn buffers_anthropic_json_and_scopes_x_api_key_to_messages() -> Result<()> {
+async fn buffers_anthropic_json_without_forwarding_client_credentials() -> Result<()> {
     let app = Router::new().route(
         RESPONSES,
         post(|headers: HeaderMap, Json(body): Json<Value>| async move {
@@ -141,25 +138,10 @@ async fn buffers_anthropic_json_and_scopes_x_api_key_to_messages() -> Result<()>
         }),
     );
     let proxy = MockProxy::start(app).await?;
-    for (path, key) in [(PATH, "bad"), (RESPONSES, PROXY_SECRET)] {
-        let rejected = proxy
-            .client
-            .post(proxy.endpoint(path))
-            .header("x-api-key", key)
-            .json(&input())
-            .send()
-            .await?;
-        assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
-        let body = rejected.json::<Value>().await?;
-        if path == PATH {
-            assert_eq!(body["type"], "error");
-        }
-        assert_eq!(body["error"]["type"], "authentication_error");
-    }
     let response = proxy
-        .client
-        .post(proxy.endpoint(PATH))
-        .header("x-api-key", PROXY_SECRET)
+        .post(PATH)
+        .header("x-api-key", "synthetic-client-key")
+        .bearer_auth("synthetic-client-token")
         .header("anthropic-version", "2023-06-01")
         .json(&input())
         .send()

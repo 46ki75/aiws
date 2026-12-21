@@ -40,7 +40,8 @@ async fn rejected(proxy: &MockProxy, body: &Value, code: &str) -> Result<Value> 
 #[tokio::test]
 async fn rejects_invalid_threads_before_inference() -> Result<()> {
     let proxy =
-        MockProxy::start_with_history(Router::new(), Arc::new(TestHistory::default())).await?;
+        MockProxy::start_with_history(Router::new(), Some(Arc::new(TestHistory::default())))
+            .await?;
     for thread in [
         json!({"type":"continue"}),
         json!({"type":"continue","previous_message_id":""}),
@@ -68,7 +69,8 @@ async fn rejects_invalid_threads_before_inference() -> Result<()> {
 #[tokio::test]
 async fn unavailable_storage_preserves_the_reply_and_requests_full_replay() -> Result<()> {
     let app = Router::new().route(RESPONSES, post(|| async { upstream(&[completion()]) }));
-    let proxy = MockProxy::start_with_history(app, Arc::new(TestHistory::unavailable())).await?;
+    let proxy =
+        MockProxy::start_with_history(app, Some(Arc::new(TestHistory::unavailable()))).await?;
     let reply = post_thread(&proxy, &create())
         .send()
         .await?
@@ -98,8 +100,8 @@ async fn replays_tools_and_text_across_streamed_and_buffered_turns() -> Result<(
         }),
     );
     let history = Arc::new(TestHistory::default());
-    let proxy = MockProxy::start_with_history(app.clone(), history.clone()).await?;
-    let peer = MockProxy::start_with_history(app, history).await?;
+    let proxy = MockProxy::start_with_history(app.clone(), Some(history.clone())).await?;
+    let peer = MockProxy::start_with_history(app, Some(history)).await?;
     let mut body = create();
     body["stream"] = json!(true);
     body["system"] = json!("Instructions");
@@ -204,7 +206,7 @@ async fn failed_continuations_leave_the_previous_message_retryable() -> Result<(
             }
         }),
     );
-    let proxy = MockProxy::start_with_history(app, Arc::new(TestHistory::default())).await?;
+    let proxy = MockProxy::start_with_history(app, Some(Arc::new(TestHistory::default()))).await?;
     let first = post_thread(&proxy, &create())
         .send()
         .await?

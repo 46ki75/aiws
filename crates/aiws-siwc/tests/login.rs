@@ -5,6 +5,21 @@
 use std::{fs::File, process::Command};
 
 #[test]
+fn cli_requires_explicit_login() -> anyhow::Result<()> {
+    let dir = tempfile::tempdir()?;
+    for args in [&[][..], &["serve"], &["login", "extra"]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_aiws-siwc"))
+            .current_dir(dir.path())
+            .env_clear()
+            .args(args)
+            .output()?;
+        assert_eq!(output.status.code(), Some(2), "{args:?}");
+        assert!(output.stdout.is_empty());
+    }
+    Ok(())
+}
+
+#[test]
 fn login_requires_an_environment_host_id_without_accessing_home() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     // A file cannot contain the old config directory. This also prevents the old

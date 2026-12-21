@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, VecDeque};
 
 use axum::{Json, Router, body::Bytes, http::StatusCode, response::IntoResponse, routing::post};
 use serde_json::{Value, json};
-use tokio::{net::TcpListener, sync::Notify, time::timeout};
+use tokio::{sync::Notify, time::timeout};
 
 use super::*;
 
@@ -72,7 +72,7 @@ struct MockEndpoint {
 
 impl MockEndpoint {
     async fn start(client_id: &str, steps: impl IntoIterator<Item = Step>) -> Result<Self> {
-        let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await?;
+        let listener = crate::bind_loopback().await?;
         let endpoint = Url::parse(&format!("http://{}/token", listener.local_addr()?))?;
         let steps = Arc::new(Mutex::new(steps.into_iter().collect::<VecDeque<_>>()));
         let expected = steps.clone();
