@@ -8,13 +8,19 @@ variable "siwc_green_arn" {
   }
 }
 
+locals {
+  # Lambda uses this STS issuer format to distinguish shared roles from user
+  # subjects for history. Fail the plan if AWS changes the issuer format.
+  sts_issuer_pattern = "^https://[a-zA-Z0-9-]+[.]tokens[.]sts[.]global[.]api[.]aws$"
+}
+
 variable "jwt" {
   type     = object({ issuer = string, audience = string, subject = string })
   nullable = false
 
   validation {
     condition = (
-      startswith(var.jwt.issuer, "https://") &&
+      can(regex(local.sts_issuer_pattern, var.jwt.issuer)) &&
       var.jwt.audience == "https://${var.custom_domain_name}" &&
       endswith(var.jwt.subject, ":role/aiws-${var.environment}-jwt")
     )
@@ -23,12 +29,11 @@ variable "jwt" {
 }
 
 variable "oidc_issuers" {
-  description = "External RS256 issuers with stable per-user subjects. Stage the Lambda configuration before enabling each issuer on the gateway."
+  description = "Additional RS256 issuers trusted by API Gateway. Each must provide stable per-user subjects."
   type = map(object({
     issuer    = string
     audiences = set(string)
     claims    = map(string)
-    enabled   = optional(bool, false)
   }))
   default  = {}
   nullable = false
@@ -38,10 +43,11 @@ variable "oidc_issuers" {
       length(var.oidc_issuers) <= 9 &&
       length(distinct([for provider in var.oidc_issuers : provider.issuer])) == length(var.oidc_issuers) &&
       alltrue([for provider in var.oidc_issuers :
-        provider.issuer != var.jwt.issuer && can(regex("^https://[^/?#@[:space:]]+(/[^?#[:space:]]*)?$", provider.issuer))
+        !can(regex(local.sts_issuer_pattern, provider.issuer)) &&
+        can(regex("^https://[^/?#@[:space:]]+(/[^?#[:space:]]*)?$", provider.issuer))
       ])
     )
-    error_message = "Use up to nine distinct HTTPS issuers without query strings or fragments, separate from the AWS issuer."
+    error_message = "Use up to nine distinct HTTPS issuers without query strings or fragments. Only the AWS jwt block may configure an STS issuer."
   }
 
   validation {
@@ -71,15 +77,6 @@ variable "oidc_issuers" {
       ])
     ])
     error_message = "Require at least one exact string claim for access. Use at most ten rules including sub, excluding reserved JWT claims."
-  }
-}
-
-# Lambda versions and REST deployments roll out separately. Include staged
-# issuers here, but never accept their tokens until explicitly enabled below.
-output "jwt_issuers" {
-  value = {
-    aws  = var.jwt.issuer
-    oidc = [for provider in var.oidc_issuers : provider.issuer]
   }
 }
 
@@ -113,7 +110,7 @@ locals {
       format    = "SINGLE_STRING"
       required  = true
     }, value == null ? {} : { expectedValues = [value] })]
-  } if provider.enabled]
+  }]
 
   security_schemes = {
     api_key = { type = "apiKey", in = "header", name = "x-api-key" }

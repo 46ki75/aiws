@@ -38,7 +38,7 @@ impl Aws {
 async fn gateway_scopes_continuations_by_trusted_context_only() -> Result<()> {
     use crate::gateway::{
         handle,
-        tests::{AWS_ISSUER, issuers, rest_event},
+        tests::{AWS_ISSUER, rest_event},
     };
 
     let mut aws = Aws::start((0..4).map(|_| rejected(json!({}))).collect()).await?;
@@ -87,7 +87,7 @@ async fn gateway_scopes_continuations_by_trusted_context_only() -> Result<()> {
             })
             .to_string(),
         );
-        let reply = handle(proxy.router(), request, Some(aws.history()), &issuers()).await?;
+        let reply = handle(proxy.router(), request, Some(aws.history())).await?;
         assert_eq!(reply.status(), expected);
         if expected == StatusCode::NOT_FOUND {
             let (_, body) = aws.calls.try_recv()?;
@@ -110,7 +110,7 @@ async fn gateway_scopes_continuations_by_trusted_context_only() -> Result<()> {
 async fn refreshed_oidc_token_claims_the_same_thread_without_replay() -> Result<()> {
     use crate::gateway::{
         handle,
-        tests::{OIDC_ISSUER, issuers, rest_event},
+        tests::{OIDC_ISSUER, rest_event},
     };
     use axum::{Extension, Router, routing::post};
 
@@ -138,7 +138,7 @@ async fn refreshed_oidc_token_claims_the_same_thread_without_replay() -> Result<
                 },
             ),
         );
-        let reply = handle(router, event.into(), Some(aws.history()), &issuers()).await?;
+        let reply = handle(router, event.into(), Some(aws.history())).await?;
         assert_eq!(reply.status(), StatusCode::OK);
     }
     let (put, _) = aws.calls.try_recv()?;

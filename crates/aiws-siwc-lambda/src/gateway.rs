@@ -1,6 +1,5 @@
-use std::{convert::Infallible, env, net::IpAddr, sync::Arc};
+use std::{convert::Infallible, net::IpAddr, sync::Arc};
 
-use anyhow::{Context, ensure};
 use axum::{
     Router,
     http::{StatusCode, header},
@@ -24,64 +23,15 @@ fn principal(parts: &[&str]) -> String {
     format!("{:x}", hash.finalize())
 }
 
-// API Gateway validates signatures, audiences and authorization rules. Pin the
-// issuer-to-identity mapping in each Lambda version, independently of the stage.
-#[derive(Default, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(super) struct JwtIssuers {
-    aws: String,
-    oidc: Vec<String>,
-}
-
-impl JwtIssuers {
-    pub fn configured() -> anyhow::Result<Self> {
-        let raw = match env::var("AIWS_SIWC_JWT_ISSUERS") {
-            Ok(raw) => raw,
-            Err(env::VarError::NotPresent) => return Ok(Self::default()),
-            Err(error) => return Err(error).context("Invalid SIWC JWT issuer configuration"),
-        };
-        Self::parse(&raw)
-    }
-
-    fn parse(raw: &str) -> anyhow::Result<Self> {
-        let config: Self =
-            serde_json::from_str(raw).context("Invalid SIWC JWT issuer configuration")?;
-        ensure!(
-            config.aws.starts_with("https://")
-                && config
-                    .oidc
-                    .iter()
-                    .all(|iss| iss.starts_with("https://") && iss != &config.aws),
-            "Expected distinct AWS and external HTTPS issuers"
-        );
-        Ok(config)
-    }
-
-    fn is_aws(&self, issuer: &str) -> bool {
-        if !self.aws.is_empty() {
-            return issuer == self.aws;
-        }
-        // Pre-upgrade stages pin the exact STS issuer and role at API Gateway
-        // but have no Lambda issuer setting. Never infer an external issuer.
-        issuer
-            .strip_prefix("https://")
-            .and_then(|host| host.strip_suffix(".tokens.sts.global.api.aws"))
-            .is_some_and(|id| {
-                !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            })
-    }
-
-    fn caller<'a>(&self, claims: &'a Value) -> Option<Caller<'a>> {
-        let issuer = value(&claims["iss"])?;
-        let subject = value(&claims["sub"])?;
-        if self.is_aws(issuer) {
-            Some(Caller::Aws { subject, claims })
-        } else if self.oidc.iter().any(|iss| iss == issuer) {
-            Some(Caller::Oidc { issuer, subject })
-        } else {
-            None
-        }
-    }
+// API Gateway authorizes the exact issuer. This only selects the history key
+// format for STS roles; proxy-api/siwc.tf reserves this hostname for them.
+fn is_sts_issuer(issuer: &str) -> bool {
+    issuer
+        .strip_prefix("https://")
+        .and_then(|host| host.strip_suffix(".tokens.sts.global.api.aws"))
+        .is_some_and(|id| {
+            !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 enum Caller<'a> {
@@ -90,7 +40,17 @@ enum Caller<'a> {
     Oidc { issuer: &'a str, subject: &'a str },
 }
 
-impl Caller<'_> {
+impl<'a> Caller<'a> {
+    fn jwt(claims: &'a Value) -> Option<Self> {
+        let issuer = value(&claims["iss"])?;
+        let subject = value(&claims["sub"])?;
+        if is_sts_issuer(issuer) {
+            Some(Self::Aws { subject, claims })
+        } else {
+            Some(Self::Oidc { issuer, subject })
+        }
+    }
+
     fn history_principal(self) -> Option<String> {
         match self {
             Self::ApiKey(id) => Some(principal(&["api-key", id])),
@@ -121,7 +81,6 @@ pub(super) async fn invoke(
     proxy: Arc<aiws_siwc::InferenceProxy>,
     request: Request,
     history: Option<Arc<History>>,
-    issuers: Arc<JwtIssuers>,
 ) -> Result<Response, Infallible> {
     // Blue is reserved for release smoke tests. Use Lambda's invocation ARN,
     // never a client header. A busy grant is normal on green but not evidence
@@ -133,14 +92,13 @@ pub(super) async fn invoke(
     {
         return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
     }
-    handle(proxy.router(), request, history, &issuers).await
+    handle(proxy.router(), request, history).await
 }
 
 pub(super) async fn handle(
     router: Router,
     mut request: Request,
     history: Option<Arc<History>>,
-    issuers: &JwtIssuers,
 ) -> Result<Response, Infallible> {
     // Neither raw client credentials nor the REST context belong in the proxy.
     request.headers_mut().remove("x-api-key");
@@ -179,7 +137,7 @@ pub(super) async fn handle(
             .authorizer
             .fields
             .get("claims")
-            .and_then(|claims| issuers.caller(claims)),
+            .and_then(Caller::jwt),
         _ => return Ok(StatusCode::NOT_FOUND.into_response()),
     };
     let mut uri = format!("/{path}");

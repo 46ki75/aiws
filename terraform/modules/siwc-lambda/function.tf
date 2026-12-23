@@ -53,12 +53,6 @@ resource "aws_iam_role_policy" "parameters" {
   })
 }
 
-variable "jwt_issuers" {
-  description = "Trusted issuer URLs from the proxy API, including staged external providers."
-  type        = object({ aws = string, oidc = set(string) })
-  nullable    = false
-}
-
 variable "history_table" {
   type     = object({ name = string, arn = string })
   nullable = false
@@ -111,7 +105,6 @@ resource "aws_lambda_function" "siwc" {
 
   environment {
     variables = merge({
-      AIWS_SIWC_JWT_ISSUERS    = jsonencode(var.jwt_issuers)
       AIWS_SIWC_OAUTH_TABLE    = var.oauth_table.name
       AIWS_SIWC_HISTORY_TABLE  = var.history_table.name
       AIWS_SIWC_HISTORY_BUCKET = var.history_bucket.name

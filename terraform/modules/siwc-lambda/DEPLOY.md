@@ -204,9 +204,12 @@ invoke permission can supply that context.
 
 ### External OIDC issuers
 
-To accept JWTs directly from another provider, add `oidc_issuers` to the
-`proxy_api` module in the [dev root](../../environments/dev/main.tf) first.
-Leave the AWS `jwt` block in place. Use an environment-specific API audience
+**One-time upgrade:** In each environment, [release SIWC](#deploy-or-roll-back)
+to `green` before adding a new issuer. Verify that AWS JWT and API-key requests
+still work. After this upgrade, issuer changes require only a Terraform apply.
+
+Add `oidc_issuers` to the `proxy_api` module in the [dev root](../../environments/dev/main.tf)
+first. Leave the AWS `jwt` block in place. Use an environment-specific API audience
 and an issuer that assigns a stable, non-recycled `sub` per user across all
 accepted audiences. The issuer URL must match `iss` exactly, including a trailing
 slash if present. API Gateway needs public HTTPS access to the provider's
@@ -218,16 +221,19 @@ oidc_issuers = {
     issuer    = "https://login.example.org/tenant/"
     audiences = ["aiws-dev"]
     claims    = { aiws_access = "granted" }
-    enabled   = false
   }
 }
 ```
 
-Configure up to nine external providers. Require at least one issuer-controlled
-string claim per provider, such as `claims = { sub = "<user-id>" }` for a single
-user. All configured claims must match exactly, including case. Arrays, booleans
-and scope rules are not supported here. Access grants all three JWT routes.
-Do not put credentials in Terraform.
+API Gateway trusts every issuer in `oidc_issuers` (up to nine) on all three
+JWT routes. Omit the map or set it to `{}` to trust only the environment's
+[AWS STS issuer](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_outbound_token_claims.html).
+Keep STS in the `jwt` block because its role subject can be shared.
+
+Require at least one issuer-controlled string claim per provider, such as
+`claims = { sub = "<user-id>" }` for a single user. All configured claims must
+match exactly, including case. Arrays, booleans and scope rules are not
+supported here. Do not put credentials in Terraform.
 
 For [Cognito user pools](https://docs.aws.amazon.com/cognito/latest/developerguide/federation-endpoints.html#user-pool-oidc-issuer),
 use a dedicated app client ID as the audience and require an ID token in
@@ -235,28 +241,24 @@ addition to the access rule, e.g. `claims = { token_use = "id", sub = "<user-id>
 [API Gateway checks `client_id` instead of `aud` for Cognito access tokens](https://docs.aws.amazon.com/apigateway/latest/developerguide/rest-api-jwt-authorizer.html#rest-api-jwt-authorizer.evaluation),
 so those tokens are not supported.
 
-Enabling, disabling, or changing a live issuer replaces the [API Gateway
+Adding, removing, or changing an issuer replaces the [API Gateway
 deployment](../proxy-api/main.tf). The GitHub Terraform workflow rejects
 replacements. [Review and apply those changes locally](../../../bootstrap/DEPLOY.md#run-terraform-locally),
 including in staging and production.
 
-1. Apply with `enabled = false` (the default). Terraform includes the issuer URL
-   in `AIWS_SIWC_JWT_ISSUERS` on `$LATEST` without enabling it on the REST API.
-2. [Release SIWC](#deploy-or-roll-back) so `green` knows the new issuer. Check
-   that AWS JWT and API-key requests still work.
-3. Set `enabled = true` and apply again. Use the [validation requests](#enable-the-endpoint)
-   with a provider-issued Bearer token. Check that an untrusted issuer or wrong
-   audience returns `401` and a missing required access claim returns `403`.
-4. Create a [message thread](#message-threads) with one token and continue it
+1. After applying, use the [validation requests](#enable-the-endpoint) with a
+   provider-issued Bearer token. Check that an untrusted issuer or wrong audience
+   returns `401` and a missing required access claim returns `403`.
+2. Create a [message thread](#message-threads) with one token and continue it
    with a fresh token for the same user, sending only new messages. Confirm the
    same DynamoDB row advances. An otherwise authorized caller with a different
    `iss` or `sub` must get `thread_not_found` for a valid, unspent cursor.
    Repeat in staging before production.
 
-To revoke access, disable the issuer and apply. **Disable all external issuers
-before rolling back to an AWS-only Lambda**: older binaries assume every JWT
-came from AWS. To remove an issuer from Lambda too, delete its entry and release
-again after applying Terraform.
+To revoke access, remove the issuer from `oidc_issuers` and apply. Before a
+rollback, remove any issuers the target version does not support and apply.
+**Remove all external issuers before rolling back to an AWS-only Lambda**:
+those versions assume every JWT came from AWS.
 
 ## Client keys and usage
 
@@ -527,7 +529,7 @@ In GitHub, run **Actions → Release SIWC → Run workflow** on `main`, select
   dependency lock before building the ZIP. Publishing requires approval.
   Run `mise run --silent siwc:check` to repeat these checks locally. Terraform
   checks stay in [CI](../../../.github/workflows/ci.yml), not the release build.
-- **rollback** skips the build. Before rolling back, [disable external issuers](#external-oidc-issuers)
+- **rollback** skips the build. Before rolling back, [remove external issuers](#external-oidc-issuers)
   the target doesn't support and [prepare SSM](#roll-back-to-an-ssm-only-version)
   if the target is SSM-only. Enter the previous green version number from the
   deployment summary in `rollback_version`. The first release has no rollback target.
