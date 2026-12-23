@@ -52,6 +52,16 @@ variable "oidc_issuers" {
     error_message = "Each external issuer requires 1–100 nonempty audiences."
   }
 
+  # REST JWT authorizers check Cognito access tokens against client_id, not
+  # their optional resource audience. Pin ID tokens on both user pool URL forms.
+  validation {
+    condition = alltrue([for provider in var.oidc_issuers :
+      lookup(provider.claims, "token_use", "") == "id" && length(provider.claims) > 1
+      if can(regex("(?i)^https://(issuer-)?cognito-idp[.][a-z0-9-]+[.]amazonaws[.]com([.]cn)?/", provider.issuer))
+    ])
+    error_message = "Cognito user pools require token_use = \"id\" and a separate exact access claim, such as sub."
+  }
+
   validation {
     condition = alltrue([for provider in var.oidc_issuers :
       length(provider.claims) > 0 && length(merge({ sub = null }, provider.claims)) <= 10 &&

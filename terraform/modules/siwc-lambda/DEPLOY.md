@@ -229,6 +229,17 @@ user. All configured claims must match exactly, including case. Arrays, booleans
 and scope rules are not supported here. Access grants all three JWT routes.
 Do not put credentials in Terraform.
 
+For [Cognito user pools](https://docs.aws.amazon.com/cognito/latest/developerguide/federation-endpoints.html#user-pool-oidc-issuer),
+use a dedicated app client ID as the audience and require an ID token in
+addition to the access rule, e.g. `claims = { token_use = "id", sub = "<user-id>" }`.
+[API Gateway checks `client_id` instead of `aud` for Cognito access tokens](https://docs.aws.amazon.com/apigateway/latest/developerguide/rest-api-jwt-authorizer.html#rest-api-jwt-authorizer.evaluation),
+so those tokens are not supported.
+
+Enabling, disabling, or changing a live issuer replaces the [API Gateway
+deployment](../proxy-api/main.tf). The GitHub Terraform workflow rejects
+replacements. [Review and apply those changes locally](../../../bootstrap/DEPLOY.md#run-terraform-locally),
+including in staging and production.
+
 1. Apply with `enabled = false` (the default). Terraform includes the issuer URL
    in `AIWS_SIWC_JWT_ISSUERS` on `$LATEST` without enabling it on the REST API.
 2. [Release SIWC](#deploy-or-roll-back) so `green` knows the new issuer. Check

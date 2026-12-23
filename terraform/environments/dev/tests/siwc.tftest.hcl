@@ -743,9 +743,9 @@ run "external_oidc_issuers" {
   variables {
     oidc_issuers = {
       personal = {
-        issuer    = "https://personal.example.org"
-        audiences = ["aiws-dev"]
-        claims    = { sub = "alice" }
+        issuer    = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_example"
+        audiences = ["dev-app-client"]
+        claims    = { sub = "alice", token_use = "id" }
         enabled   = true
       }
       staged = {
@@ -765,7 +765,7 @@ run "external_oidc_issuers" {
   assert {
     condition = output.jwt_issuers == {
       aws  = var.jwt.issuer
-      oidc = ["https://personal.example.org", "https://staged.example.org", "https://login.example.org/tenant/"]
+      oidc = ["https://cognito-idp.us-east-1.amazonaws.com/us-east-1_example", "https://staged.example.org", "https://login.example.org/tenant/"]
     }
     error_message = "Lambda must learn the exact issuer URLs, including staged providers, without taking over claim validation."
   }
@@ -780,9 +780,12 @@ run "external_oidc_issuers" {
           additionalClaims = [{ claimName = "sub", format = "SINGLE_STRING", required = true, expectedValues = [var.jwt.subject] }]
         },
         {
-          issuer           = "https://personal.example.org"
-          audiences        = ["aiws-dev"]
-          additionalClaims = [{ claimName = "sub", format = "SINGLE_STRING", required = true, expectedValues = ["alice"] }]
+          issuer    = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_example"
+          audiences = ["dev-app-client"]
+          additionalClaims = [
+            { claimName = "sub", format = "SINGLE_STRING", required = true, expectedValues = ["alice"] },
+            { claimName = "token_use", format = "SINGLE_STRING", required = true, expectedValues = ["id"] }
+          ]
         },
         {
           issuer    = "https://login.example.org/tenant/"
@@ -827,6 +830,59 @@ run "oidc_requires_audience" {
   }
   variables {
     oidc_issuers = { team = { issuer = "https://login.example.org", audiences = [], claims = { sub = "alice" } } }
+  }
+  expect_failures = [var.oidc_issuers]
+}
+
+run "cognito_requires_id_tokens" {
+  command = plan
+  module {
+    source = "../../modules/proxy-api"
+  }
+  variables {
+    oidc_issuers = {
+      pool = {
+        issuer    = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_example"
+        audiences = ["dev-app-client"]
+        claims    = { sub = "alice" }
+        enabled   = true
+      }
+    }
+  }
+  expect_failures = [var.oidc_issuers]
+}
+
+run "updated_cognito_issuer_rejects_access_tokens" {
+  command = plan
+  module {
+    source = "../../modules/proxy-api"
+  }
+  variables {
+    oidc_issuers = {
+      pool = {
+        issuer    = "https://issuer-cognito-idp.us-east-1.amazonaws.com/us-east-1_example"
+        audiences = ["dev-app-client"]
+        claims    = { sub = "alice", token_use = "access" }
+        enabled   = true
+      }
+    }
+  }
+  expect_failures = [var.oidc_issuers]
+}
+
+run "cognito_token_type_alone_is_not_an_access_rule" {
+  command = plan
+  module {
+    source = "../../modules/proxy-api"
+  }
+  variables {
+    oidc_issuers = {
+      pool = {
+        issuer    = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_example"
+        audiences = ["dev-app-client"]
+        claims    = { token_use = "id" }
+      }
+    }
   }
   expect_failures = [var.oidc_issuers]
 }
