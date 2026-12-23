@@ -36,7 +36,10 @@ impl Aws {
 
 #[tokio::test]
 async fn gateway_scopes_continuations_by_trusted_context_only() -> Result<()> {
-    use crate::gateway::{handle, tests::rest_event};
+    use crate::gateway::{
+        handle,
+        tests::{AWS_ISSUER, issuers, rest_event},
+    };
 
     let mut aws = Aws::start((0..4).map(|_| rejected(json!({}))).collect()).await?;
     let proxy = aiws_siwc::InferenceProxy::for_gateway(Some("synthetic")).await?;
@@ -48,16 +51,21 @@ async fn gateway_scopes_continuations_by_trusted_context_only() -> Result<()> {
         (
             "jwt",
             None,
-            json!({"sub":"role", "jti":"one"}),
+            json!({"iss":AWS_ISSUER,"sub":"role", "jti":"one"}),
             StatusCode::NOT_FOUND,
         ),
         (
             "jwt",
             None,
-            json!({"sub":"role", "jti":"two"}),
+            json!({"iss":AWS_ISSUER,"sub":"role", "jti":"two"}),
             StatusCode::NOT_FOUND,
         ),
-        ("jwt", None, json!({"sub":"role"}), StatusCode::BAD_REQUEST),
+        (
+            "jwt",
+            None,
+            json!({"iss":AWS_ISSUER,"sub":"role"}),
+            StatusCode::BAD_REQUEST,
+        ),
         ("api-key", None, json!(null), StatusCode::UNAUTHORIZED),
     ] {
         let event = rest_event(
@@ -79,7 +87,7 @@ async fn gateway_scopes_continuations_by_trusted_context_only() -> Result<()> {
             })
             .to_string(),
         );
-        let reply = handle(proxy.router(), request, Some(aws.history())).await?;
+        let reply = handle(proxy.router(), request, Some(aws.history()), &issuers()).await?;
         assert_eq!(reply.status(), expected);
         if expected == StatusCode::NOT_FOUND {
             let (_, body) = aws.calls.try_recv()?;
@@ -95,6 +103,51 @@ async fn gateway_scopes_continuations_by_trusted_context_only() -> Result<()> {
         }
         assert!(aws.calls.is_empty());
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn refreshed_oidc_token_claims_the_same_thread_without_replay() -> Result<()> {
+    use crate::gateway::{
+        handle,
+        tests::{OIDC_ISSUER, issuers, rest_event},
+    };
+    use axum::{Extension, Router, routing::post};
+
+    let mut aws = Aws::start(vec![ok(), ok(), ok(), "snapshot".into_response()]).await?;
+    let first = ThreadCursor::create();
+    let next = ThreadCursor::continuation(first.id()).expect("valid cursor");
+    for (token, cursor) in [("first", first.clone()), ("refreshed", next.clone())] {
+        let event = rest_event(
+            "/siwc/jwt/v1/messages",
+            None,
+            None,
+            json!({"claims":{
+                "iss":OIDC_ISSUER,"sub":"alice","jti":token
+            }}),
+        )?;
+        let router = Router::new().route(
+            "/v1/messages",
+            post(
+                move |Extension(store): Extension<Arc<dyn ThreadStore>>| async move {
+                    if cursor.previous().is_none() {
+                        assert!(store.commit(&cursor, Some(b"snapshot".to_vec())).await);
+                    } else {
+                        assert_eq!(store.claim(&cursor).await, Ok(b"snapshot".to_vec()));
+                    }
+                },
+            ),
+        );
+        let reply = handle(router, event.into(), Some(aws.history()), &issuers()).await?;
+        assert_eq!(reply.status(), StatusCode::OK);
+    }
+    let (put, _) = aws.calls.try_recv()?;
+    let created = aws.request("DynamoDB_20120810.UpdateItem")?;
+    let scope = created["Key"]["principal_id"]["S"].as_str().expect("scope");
+    assert_eq!(created["Key"]["thread_id"]["S"], first.thread_id());
+    aws.update(&next, scope)?;
+    let (get, _) = aws.calls.try_recv()?;
+    assert_eq!(get.uri.path(), put.uri.path());
     Ok(())
 }
 

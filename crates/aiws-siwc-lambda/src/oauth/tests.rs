@@ -87,7 +87,7 @@ async fn blue_requires_an_unclaimed_grant_without_blocking_green_cold_starts() -
         ("blue", StatusCode::UNAUTHORIZED),
         ("blue", StatusCode::SERVICE_UNAVAILABLE),
     ] {
-        let service = service_fn(|request| invoke(proxy.clone(), request, None));
+        let service = service_fn(|request| invoke(proxy.clone(), request, None, Arc::default()));
         let request = rest_event("/siwc/api-key/v1/responses", None, None, json!(null))?;
         let mut event = LambdaEvent::new(request, Default::default());
         event.context.invoked_function_arn =

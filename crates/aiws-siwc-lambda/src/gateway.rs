@@ -1,5 +1,6 @@
-use std::{convert::Infallible, net::IpAddr, sync::Arc};
+use std::{convert::Infallible, env, net::IpAddr, sync::Arc};
 
+use anyhow::{Context, ensure};
 use axum::{
     Router,
     http::{StatusCode, header},
@@ -23,11 +24,87 @@ fn principal(parts: &[&str]) -> String {
     format!("{:x}", hash.finalize())
 }
 
-fn jwt_principal(claims: &Value) -> Option<String> {
-    fn value(field: &Value) -> Option<&str> {
-        field.as_str().filter(|s| !matches!(s.trim(), "" | "-"))
+// API Gateway validates signatures, audiences and authorization rules. Pin the
+// issuer-to-identity mapping in each Lambda version, independently of the stage.
+#[derive(Default, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct JwtIssuers {
+    aws: String,
+    oidc: Vec<String>,
+}
+
+impl JwtIssuers {
+    pub fn configured() -> anyhow::Result<Self> {
+        let raw = match env::var("AIWS_SIWC_JWT_ISSUERS") {
+            Ok(raw) => raw,
+            Err(env::VarError::NotPresent) => return Ok(Self::default()),
+            Err(error) => return Err(error).context("Invalid SIWC JWT issuer configuration"),
+        };
+        Self::parse(&raw)
     }
-    let subject = value(&claims["sub"])?;
+
+    fn parse(raw: &str) -> anyhow::Result<Self> {
+        let config: Self =
+            serde_json::from_str(raw).context("Invalid SIWC JWT issuer configuration")?;
+        ensure!(
+            config.aws.starts_with("https://")
+                && config
+                    .oidc
+                    .iter()
+                    .all(|iss| iss.starts_with("https://") && iss != &config.aws),
+            "Expected distinct AWS and external HTTPS issuers"
+        );
+        Ok(config)
+    }
+
+    fn is_aws(&self, issuer: &str) -> bool {
+        if !self.aws.is_empty() {
+            return issuer == self.aws;
+        }
+        // Pre-upgrade stages pin the exact STS issuer and role at API Gateway
+        // but have no Lambda issuer setting. Never infer an external issuer.
+        issuer
+            .strip_prefix("https://")
+            .and_then(|host| host.strip_suffix(".tokens.sts.global.api.aws"))
+            .is_some_and(|id| {
+                !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+    }
+
+    fn caller<'a>(&self, claims: &'a Value) -> Option<Caller<'a>> {
+        let issuer = value(&claims["iss"])?;
+        let subject = value(&claims["sub"])?;
+        if self.is_aws(issuer) {
+            Some(Caller::Aws { subject, claims })
+        } else if self.oidc.iter().any(|iss| iss == issuer) {
+            Some(Caller::Oidc { issuer, subject })
+        } else {
+            None
+        }
+    }
+}
+
+enum Caller<'a> {
+    ApiKey(&'a str),
+    Aws { subject: &'a str, claims: &'a Value },
+    Oidc { issuer: &'a str, subject: &'a str },
+}
+
+impl Caller<'_> {
+    fn history_principal(self) -> Option<String> {
+        match self {
+            Self::ApiKey(id) => Some(principal(&["api-key", id])),
+            Self::Aws { subject, claims } => aws_principal(subject, claims),
+            Self::Oidc { issuer, subject } => Some(principal(&["oidc", issuer, subject])),
+        }
+    }
+}
+
+fn value(field: &Value) -> Option<&str> {
+    field.as_str().filter(|s| !matches!(s.trim(), "" | "-"))
+}
+
+fn aws_principal(subject: &str, claims: &Value) -> Option<String> {
     let sts = &claims["https://sts.amazonaws.com/"];
     // STS sub is the shared IAM role, not the human. Only a trusted Identity
     // Center identity can continue across tokens; never use request tags.
@@ -44,6 +121,7 @@ pub(super) async fn invoke(
     proxy: Arc<aiws_siwc::InferenceProxy>,
     request: Request,
     history: Option<Arc<History>>,
+    issuers: Arc<JwtIssuers>,
 ) -> Result<Response, Infallible> {
     // Blue is reserved for release smoke tests. Use Lambda's invocation ARN,
     // never a client header. A busy grant is normal on green but not evidence
@@ -55,13 +133,14 @@ pub(super) async fn invoke(
     {
         return Ok(StatusCode::SERVICE_UNAVAILABLE.into_response());
     }
-    handle(proxy.router(), request, history).await
+    handle(proxy.router(), request, history, &issuers).await
 }
 
 pub(super) async fn handle(
     router: Router,
     mut request: Request,
     history: Option<Arc<History>>,
+    issuers: &JwtIssuers,
 ) -> Result<Response, Infallible> {
     // Neither raw client credentials nor the REST context belong in the proxy.
     request.headers_mut().remove("x-api-key");
@@ -89,11 +168,18 @@ pub(super) async fn handle(
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
     // REST API authorizer claims are under authorizer.claims, not HTTP API's jwt.claims.
-    // API Gateway enforces the exact role ARN before forwarding a JWT request.
-    let claims = context.authorizer.fields.get("claims");
-    let identity = match scheme {
-        "api-key" => context.identity.api_key_id.as_deref(),
-        "jwt" => claims.and_then(|claims| claims["sub"].as_str()),
+    let caller = match scheme {
+        "api-key" => context
+            .identity
+            .api_key_id
+            .as_deref()
+            .filter(|id| !matches!(id.trim(), "" | "-"))
+            .map(Caller::ApiKey),
+        "jwt" => context
+            .authorizer
+            .fields
+            .get("claims")
+            .and_then(|claims| issuers.caller(claims)),
         _ => return Ok(StatusCode::NOT_FOUND.into_response()),
     };
     let mut uri = format!("/{path}");
@@ -104,19 +190,12 @@ pub(super) async fn handle(
     let Ok(uri) = uri.parse() else {
         return Ok(StatusCode::BAD_REQUEST.into_response());
     };
-    if let Some(id) = identity.filter(|id| !matches!(id.trim(), "" | "-")) {
-        let store = history
-            .filter(|_| path == "v1/messages")
-            .and_then(|history| {
-                let scope = if scheme == "api-key" {
-                    principal(&["api-key", id])
-                } else {
-                    jwt_principal(claims?)?
-                };
-                Some(history.scoped(scope))
-            });
-        if let Some(store) = store {
-            request.extensions_mut().insert(store);
+    if let Some(caller) = caller {
+        if path == "v1/messages"
+            && let Some(history) = history
+            && let Some(scope) = caller.history_principal()
+        {
+            request.extensions_mut().insert(history.scoped(scope));
         }
         request
             .extensions_mut()

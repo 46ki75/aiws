@@ -38,11 +38,12 @@ async fn main() -> ExitCode {
 async fn run() -> anyhow::Result<()> {
     use anyhow::Context;
 
+    let issuers = std::sync::Arc::new(gateway::JwtIssuers::configured()?);
     let (proxy, history) = parameters::load_proxy().await?;
     let proxy = std::sync::Arc::new(proxy);
     let candidate = proxy.clone();
     let service = lambda_http::service_fn(move |request| {
-        gateway::invoke(candidate.clone(), request, history.clone())
+        gateway::invoke(candidate.clone(), request, history.clone(), issuers.clone())
     });
     let result = lambda_http::run_with_streaming_response(service).await;
     proxy.close().await?;

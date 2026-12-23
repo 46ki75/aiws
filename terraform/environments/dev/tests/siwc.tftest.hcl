@@ -311,6 +311,7 @@ run "bootstrap" {
     reserved_concurrent_executions = 20
     github_releases                = true
     legacy_ssm                     = true
+    jwt_issuers                    = { aws = "https://dev.tokens.sts.global.api.aws", oidc = ["https://login.example.org/tenant/"] }
     oauth_table                    = { name = "aiws-dev-oauth", arn = "arn:aws:dynamodb:ap-northeast-1:741297776677:table/aiws-dev-oauth" }
     history_table                  = { name = "aiws-dev-history", arn = "arn:aws:dynamodb:ap-northeast-1:741297776677:table/aiws-dev-history" }
     history_bucket                 = { name = "aiws-dev-history-741297776677", arn = "arn:aws:s3:::aiws-dev-history-741297776677" }
@@ -347,6 +348,7 @@ run "bootstrap" {
     condition = (
       aws_lambda_function.siwc.environment[0].variables == tomap({
         AIWS_SIWC_PARAMETER_PREFIX = "aiws-dev-siwc"
+        AIWS_SIWC_JWT_ISSUERS      = jsonencode({ aws = "https://dev.tokens.sts.global.api.aws", oidc = ["https://login.example.org/tenant/"] })
         AIWS_SIWC_OAUTH_TABLE      = "aiws-dev-oauth"
         AIWS_SIWC_HISTORY_TABLE    = "aiws-dev-history"
         AIWS_SIWC_HISTORY_BUCKET   = "aiws-dev-history-741297776677"
@@ -358,7 +360,7 @@ run "bootstrap" {
         Resource = "arn:aws:ssm:ap-northeast-1:741297776677:parameter/aiws-dev-siwc-access-token"
       }
     )
-    error_message = "Pass only storage names and the parameter prefix. Scope SSM reads to the upstream dev access token."
+    error_message = "Pass only issuer URLs, storage names and the parameter prefix. Scope SSM reads to the upstream dev access token."
   }
 
   assert {
@@ -462,6 +464,7 @@ run "protected_release" {
     environment              = "prod"
     permissions_boundary_arn = "arn:aws:iam::722285836028:policy/aiws-prod-siwc-boundary"
     github_releases          = true
+    jwt_issuers              = { aws = "https://prod.tokens.sts.global.api.aws", oidc = [] }
     oauth_table              = { name = "aiws-prod-oauth", arn = "arn:aws:dynamodb:ap-northeast-1:722285836028:table/aiws-prod-oauth" }
     history_table            = { name = "aiws-prod-history", arn = "arn:aws:dynamodb:ap-northeast-1:722285836028:table/aiws-prod-history" }
     history_bucket           = { name = "aiws-prod-history-722285836028", arn = "arn:aws:s3:::aiws-prod-history-722285836028" }
@@ -498,6 +501,7 @@ run "shared_concurrency" {
     environment              = "dev"
     permissions_boundary_arn = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary"
     github_releases          = false
+    jwt_issuers              = { aws = "https://dev.tokens.sts.global.api.aws", oidc = [] }
     oauth_table              = { name = "aiws-dev-oauth", arn = "arn:aws:dynamodb:ap-northeast-1:741297776677:table/aiws-dev-oauth" }
     history_table            = { name = "aiws-dev-history", arn = "arn:aws:dynamodb:ap-northeast-1:741297776677:table/aiws-dev-history" }
     history_bucket           = { name = "aiws-dev-history-741297776677", arn = "arn:aws:s3:::aiws-dev-history-741297776677" }
@@ -517,6 +521,22 @@ run "shared_concurrency" {
   }
 }
 
+# Defaults for the proxy-api module runs.
+variables {
+  environment              = "dev"
+  siwc_green_arn           = "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc:green"
+  public_endpoint_enabled  = true
+  permissions_boundary_arn = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary"
+  custom_domain_name       = "dev-aiws.ikuma.cloud"
+  throttling               = { rate = 1, burst = 5 }
+  usage_plan               = { daily_quota = 1000, clients = ["pi"] }
+  jwt = {
+    issuer   = "https://dev.tokens.sts.global.api.aws"
+    audience = "https://dev-aiws.ikuma.cloud"
+    subject  = "arn:aws:iam::741297776677:role/aiws-dev-jwt"
+  }
+}
+
 run "streaming_api" {
   command = plan
 
@@ -525,18 +545,7 @@ run "streaming_api" {
   }
 
   variables {
-    environment              = "dev"
-    siwc_green_arn           = "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc:green"
-    public_endpoint_enabled  = true
-    permissions_boundary_arn = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary"
-    custom_domain_name       = "dev-aiws.ikuma.cloud"
-    throttling               = { rate = 1, burst = 5 }
-    usage_plan               = { daily_quota = 1000, clients = ["pi", "other"] }
-    jwt = {
-      issuer   = "https://dev.tokens.sts.global.api.aws"
-      audience = "https://dev-aiws.ikuma.cloud"
-      subject  = "arn:aws:iam::741297776677:role/aiws-dev-jwt"
-    }
+    usage_plan = { daily_quota = 1000, clients = ["pi", "other"] }
   }
 
   override_resource {
@@ -651,6 +660,7 @@ run "streaming_api" {
 
   assert {
     condition = (
+      output.jwt_issuers == { aws = var.jwt.issuer, oidc = [] } &&
       aws_api_gateway_rest_api.proxy.fail_on_warnings &&
       aws_api_gateway_rest_api.proxy.put_rest_api_mode == "overwrite" &&
       aws_api_gateway_deployment.openapi.triggers.siwc == sha256(aws_api_gateway_rest_api.proxy.body) &&
@@ -723,7 +733,7 @@ run "streaming_api" {
   }
 }
 
-run "unpublished_endpoint" {
+run "external_oidc_issuers" {
   command = plan
 
   module {
@@ -731,18 +741,157 @@ run "unpublished_endpoint" {
   }
 
   variables {
-    environment              = "dev"
-    siwc_green_arn           = "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc:green"
-    public_endpoint_enabled  = true
-    permissions_boundary_arn = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary"
-    custom_domain_name       = "dev-aiws.ikuma.cloud"
-    throttling               = { rate = 1, burst = 5 }
-    usage_plan               = { daily_quota = 1000, clients = ["pi"] }
-    jwt = {
-      issuer   = "https://dev.tokens.sts.global.api.aws"
-      audience = "https://dev-aiws.ikuma.cloud"
-      subject  = "arn:aws:iam::741297776677:role/aiws-dev-jwt"
+    oidc_issuers = {
+      personal = {
+        issuer    = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_example"
+        audiences = ["dev-app-client"]
+        claims    = { sub = "alice", token_use = "id" }
+        enabled   = true
+      }
+      staged = {
+        issuer    = "https://staged.example.org"
+        audiences = ["aiws-dev"]
+        claims    = { aiws_access = "granted" }
+      }
+      team = {
+        issuer    = "https://login.example.org/tenant/"
+        audiences = ["aiws-dev", "aiws-dev-cli"]
+        claims    = { aiws_access = "granted" }
+        enabled   = true
+      }
     }
+  }
+
+  assert {
+    condition = output.jwt_issuers == {
+      aws  = var.jwt.issuer
+      oidc = ["https://cognito-idp.us-east-1.amazonaws.com/us-east-1_example", "https://staged.example.org", "https://login.example.org/tenant/"]
+    }
+    error_message = "Lambda must learn the exact issuer URLs, including staged providers, without taking over claim validation."
+  }
+
+  assert {
+    condition = jsondecode(aws_api_gateway_rest_api.proxy.body).components.securitySchemes.jwt["x-amazon-apigateway-authorizer"].jwtConfiguration == {
+      defaultAlgorithms = ["RS256"]
+      issuers = [
+        {
+          issuer           = var.jwt.issuer
+          audiences        = [var.jwt.audience]
+          additionalClaims = [{ claimName = "sub", format = "SINGLE_STRING", required = true, expectedValues = [var.jwt.subject] }]
+        },
+        {
+          issuer    = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_example"
+          audiences = ["dev-app-client"]
+          additionalClaims = [
+            { claimName = "sub", format = "SINGLE_STRING", required = true, expectedValues = ["alice"] },
+            { claimName = "token_use", format = "SINGLE_STRING", required = true, expectedValues = ["id"] }
+          ]
+        },
+        {
+          issuer    = "https://login.example.org/tenant/"
+          audiences = ["aiws-dev", "aiws-dev-cli"]
+          additionalClaims = [
+            { claimName = "aiws_access", format = "SINGLE_STRING", required = true, expectedValues = ["granted"] },
+            { claimName = "sub", format = "SINGLE_STRING", required = true }
+          ]
+        }
+      ]
+    }
+    error_message = "Only enabled issuers may be trusted, each with its own audiences, access checks and required subject."
+  }
+}
+
+run "cannot_override_aws_issuer" {
+  command = plan
+  module {
+    source = "../../modules/proxy-api"
+  }
+  variables {
+    oidc_issuers = { duplicate = { issuer = "https://dev.tokens.sts.global.api.aws", audiences = ["other"], claims = { sub = "any" } } }
+  }
+  expect_failures = [var.oidc_issuers]
+}
+
+run "oidc_requires_access_rule" {
+  command = plan
+  module {
+    source = "../../modules/proxy-api"
+  }
+  variables {
+    oidc_issuers = { team = { issuer = "https://login.example.org", audiences = ["aiws"], claims = {} } }
+  }
+  expect_failures = [var.oidc_issuers]
+}
+
+run "oidc_requires_audience" {
+  command = plan
+  module {
+    source = "../../modules/proxy-api"
+  }
+  variables {
+    oidc_issuers = { team = { issuer = "https://login.example.org", audiences = [], claims = { sub = "alice" } } }
+  }
+  expect_failures = [var.oidc_issuers]
+}
+
+run "cognito_requires_id_tokens" {
+  command = plan
+  module {
+    source = "../../modules/proxy-api"
+  }
+  variables {
+    oidc_issuers = {
+      pool = {
+        issuer    = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_example"
+        audiences = ["dev-app-client"]
+        claims    = { sub = "alice" }
+        enabled   = true
+      }
+    }
+  }
+  expect_failures = [var.oidc_issuers]
+}
+
+run "updated_cognito_issuer_rejects_access_tokens" {
+  command = plan
+  module {
+    source = "../../modules/proxy-api"
+  }
+  variables {
+    oidc_issuers = {
+      pool = {
+        issuer    = "https://issuer-cognito-idp.us-east-1.amazonaws.com/us-east-1_example"
+        audiences = ["dev-app-client"]
+        claims    = { sub = "alice", token_use = "access" }
+        enabled   = true
+      }
+    }
+  }
+  expect_failures = [var.oidc_issuers]
+}
+
+run "cognito_token_type_alone_is_not_an_access_rule" {
+  command = plan
+  module {
+    source = "../../modules/proxy-api"
+  }
+  variables {
+    oidc_issuers = {
+      pool = {
+        issuer    = "https://cognito-idp.us-east-1.amazonaws.com/us-east-1_example"
+        audiences = ["dev-app-client"]
+        claims    = { token_use = "id" }
+      }
+    }
+  }
+  expect_failures = [var.oidc_issuers]
+}
+
+run "unpublished_endpoint" {
+  command = plan
+
+  module {
+    source = "../../modules/proxy-api"
   }
 
   override_data {
@@ -762,18 +911,9 @@ run "disabled_endpoint" {
   }
 
   variables {
-    environment              = "dev"
-    siwc_green_arn           = "arn:aws:lambda:ap-northeast-1:741297776677:function:aiws-dev-siwc:green"
-    public_endpoint_enabled  = false
-    permissions_boundary_arn = "arn:aws:iam::741297776677:policy/aiws-dev-siwc-boundary"
-    custom_domain_name       = "dev-aiws.ikuma.cloud"
-    throttling               = { rate = 0.5, burst = 3 }
-    usage_plan               = { daily_quota = 200, clients = ["pi"] }
-    jwt = {
-      issuer   = "https://dev.tokens.sts.global.api.aws"
-      audience = "https://dev-aiws.ikuma.cloud"
-      subject  = "arn:aws:iam::741297776677:role/aiws-dev-jwt"
-    }
+    public_endpoint_enabled = false
+    throttling              = { rate = 0.5, burst = 3 }
+    usage_plan              = { daily_quota = 200, clients = ["pi"] }
   }
 
   assert {
