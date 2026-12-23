@@ -49,7 +49,6 @@ dependencies = [
  "axum",
  "futures-util",
  "lambda_http",
- "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",

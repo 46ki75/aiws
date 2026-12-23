@@ -9,7 +9,7 @@ use serde_json::json;
 use super::*;
 
 async fn handle(router: Router, request: Request) -> Result<Response, Infallible> {
-    super::handle(router, request, None, &issuers()).await
+    super::handle(router, request, None).await
 }
 
 fn key_event(path: &str, source_ip: Option<&str>) -> Result<LambdaRequest> {
@@ -19,11 +19,6 @@ fn key_event(path: &str, source_ip: Option<&str>) -> Result<LambdaRequest> {
 pub(crate) const AWS_ISSUER: &str = "https://dev.tokens.sts.global.api.aws";
 pub(crate) const OIDC_ISSUER: &str = "https://id.example.org/tenant/";
 const OTHER_ISSUER: &str = "https://id.example.org/other";
-
-pub(crate) fn issuers() -> JwtIssuers {
-    JwtIssuers::parse(&json!({"aws": AWS_ISSUER, "oidc": [OIDC_ISSUER, OTHER_ISSUER]}).to_string())
-        .expect("valid issuer configuration")
-}
 
 fn jwt_event(path: &str, source_ip: Option<&str>) -> Result<LambdaRequest> {
     rest_event(
@@ -73,10 +68,9 @@ pub(crate) fn rest_event(
 
 #[test]
 fn history_never_shares_a_scope_between_callers_of_the_same_jwt_role() {
-    let config = issuers();
     let jwt_principal = |mut claims: Value| {
         claims["iss"] = json!(AWS_ISSUER);
-        config.caller(&claims)?.history_principal()
+        Caller::jwt(&claims)?.history_principal()
     };
     let subject = "arn:aws:iam::741297776677:role/aiws-dev-jwt";
     let first = json!({"sub":subject,"jti":"first"});
@@ -109,11 +103,9 @@ fn history_never_shares_a_scope_between_callers_of_the_same_jwt_role() {
 
 #[test]
 fn oidc_history_uses_only_the_verified_issuer_and_subject() {
-    let config = issuers();
     let scope = |claims: Value| {
-        config
-            .caller(&claims)
-            .expect("trusted issuer and subject")
+        Caller::jwt(&claims)
+            .expect("gateway supplied issuer and subject")
             .history_principal()
             .expect("caller has a history identity")
     };
@@ -126,49 +118,27 @@ fn oidc_history_uses_only_the_verified_issuer_and_subject() {
     assert_eq!(first, scope(refreshed.clone()));
     refreshed["iss"] = json!(AWS_ISSUER);
     assert_ne!(first, scope(refreshed));
-    assert_ne!(first, scope(json!({"iss":OTHER_ISSUER,"sub":"alice"})));
+    for issuer in [
+        OTHER_ISSUER,
+        OIDC_ISSUER.trim_end_matches('/'),
+        "https://id.example.org/tenant.tokens.sts.global.api.aws",
+    ] {
+        let other = scope(json!({"iss":issuer,"sub":"alice"}));
+        assert_eq!(other, principal(&["oidc", issuer, "alice"]));
+        assert_ne!(first, other);
+    }
     assert_ne!(first, scope(json!({"iss":OIDC_ISSUER,"sub":"bob"})));
 }
 
 #[test]
-fn only_legacy_stages_rely_on_gateway_pinning_the_sts_issuer() {
-    let legacy = JwtIssuers::default();
-    let claims = json!({"iss":AWS_ISSUER,"sub":"role","jti":"first"});
-    let old = legacy
-        .caller(&claims)
-        .expect("legacy STS")
-        .history_principal();
-    let new = issuers()
-        .caller(&claims)
-        .expect("configured STS")
-        .history_principal();
-    assert_eq!(old, new);
-    for issuer in [
-        OIDC_ISSUER,
-        "https://other.example.org/fake.tokens.sts.global.api.aws",
-    ] {
-        assert!(legacy.caller(&json!({"iss":issuer,"sub":"role"})).is_none());
-    }
-    let foreign = json!({"iss":"https://other.tokens.sts.global.api.aws","sub":"role"});
-    assert!(issuers().caller(&foreign).is_none());
-}
-
-#[test]
-fn issuer_configuration_cannot_reclassify_aws_or_trust_unknown_issuers() {
-    for raw in [
-        "{}",
-        "not json",
-        r#"{"aws":"https://a","oidc":["https://a"]}"#,
-        r#"{"aws":"https://a","oidc":["http://b"]}"#,
-    ] {
-        assert!(JwtIssuers::parse(raw).is_err());
-    }
-    let config =
-        JwtIssuers::parse(&json!({"aws":AWS_ISSUER,"oidc":[]}).to_string()).expect("AWS only");
-    assert!(
-        config
-            .caller(&json!({"iss":OIDC_ISSUER,"sub":"alice"}))
-            .is_none()
+fn sts_history_never_falls_back_to_the_shared_role_subject() {
+    let issuer = "https://abc123-def456-ghi789-jkl012.tokens.sts.global.api.aws";
+    let claims = json!({"iss":issuer,"sub":"role"});
+    assert_eq!(
+        Caller::jwt(&claims)
+            .expect("STS caller")
+            .history_principal(),
+        None
     );
 }
 
@@ -337,15 +307,12 @@ async fn credentials_cannot_cross_between_routes() -> Result<()> {
             json!({"jwt":{"claims":{"iss":OIDC_ISSUER,"sub":"alice"}}}),
         ),
         ("jwt", None, json!({"claims":{"sub":"role"}})),
+        ("jwt", None, json!({"claims":{"iss":" ","sub":"alice"}})),
+        ("jwt", None, json!({"claims":{"iss":"-","sub":"alice"}})),
         (
             "jwt",
             None,
-            json!({"claims":{"iss":"https://id.example.org/tenant","sub":"alice"}}),
-        ),
-        (
-            "jwt",
-            None,
-            json!({"claims":{"iss":"https://unknown.example.org","sub":"alice","jti":"one"}}),
+            json!({"claims":{"iss":[OIDC_ISSUER],"sub":"alice"}}),
         ),
         ("jwt", None, json!({"claims":{"iss":OIDC_ISSUER}})),
         ("jwt", None, json!({"claims":{"iss":OIDC_ISSUER,"sub":" "}})),
