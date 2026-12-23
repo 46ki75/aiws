@@ -20,6 +20,7 @@ module "siwc_lambda" {
   permissions_boundary_arn       = module.account_baseline.permissions_boundary_arn
   github_releases                = module.account_baseline.github_oidc_enabled
   legacy_ssm                     = true
+  jwt_issuers                    = module.proxy_api.jwt_issuers
   oauth_table                    = module.proxy_storage.oauth_table
   history_table                  = module.proxy_storage.history_table
   history_bucket                 = module.proxy_storage.history_bucket

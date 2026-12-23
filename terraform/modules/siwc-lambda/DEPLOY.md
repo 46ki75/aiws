@@ -187,18 +187,65 @@ and `/v1/chat/completions`. Choose one credential per request:
 
 | Prefix | Header | API Gateway check |
 | --- | --- | --- |
-| `/siwc/jwt` | `Authorization: Bearer <JWT>` | [Native REST JWT authorizer](https://docs.aws.amazon.com/apigateway/latest/developerguide/rest-api-jwt-authorizer.html): environment issuer, RS256, proxy origin as audience and exact `aiws-<environment>-jwt` role ARN as `sub` |
+| `/siwc/jwt` | `Authorization: Bearer <JWT>` | [Native REST JWT authorizer](https://docs.aws.amazon.com/apigateway/latest/developerguide/rest-api-jwt-authorizer.html): RS256, trusted issuer, issuer-specific audience and required claims |
 | `/siwc/api-key` | `X-API-Key: <gateway key>` | Active key on the stage's usage plan |
 
+By default the gateway trusts only the environment's AWS issuer, with the proxy
+origin as audience and the exact `aiws-<environment>-jwt` role ARN as `sub`.
 [Request a five-minute JWT](../account-baseline/DEPLOY.md#request-a-proxy-jwt)
-with the target account's JWT role, not the Terraform role. JWT requests do not consume a
-key's daily quota. On both prefixes, the stage throttles each method at 1 request
-per second with a burst of 5, shared across clients.
+with that role, not the Terraform role. JWT requests do not consume a key's daily
+quota. On both prefixes, the stage throttles each method at 1 request per second
+with a burst of 5, shared across clients.
 
-Lambda requires the route's [authorizer subject](https://docs.aws.amazon.com/apigateway/latest/developerguide/rest-api-jwt-authorizer-claims.html)
-or key ID in the REST request context and strips both credential headers and the
-context before routing. Restrict direct Lambda invocation: a caller with invoke
-permission can supply that context.
+Lambda reads the [verified issuer and subject](https://docs.aws.amazon.com/apigateway/latest/developerguide/rest-api-jwt-authorizer-claims.html)
+or key ID from the REST request context and strips both credential headers and
+the context before routing. Restrict direct Lambda invocation: a caller with
+invoke permission can supply that context.
+
+### External OIDC issuers
+
+To accept JWTs directly from another provider, add `oidc_issuers` to the
+`proxy_api` module in the [dev root](../../environments/dev/main.tf) first.
+Leave the AWS `jwt` block in place. Use an environment-specific API audience
+and an issuer that assigns a stable, non-recycled `sub` per user across all
+accepted audiences. The issuer URL must match `iss` exactly, including a trailing
+slash if present. API Gateway needs public HTTPS access to the provider's
+[discovery document and signing keys](https://docs.aws.amazon.com/apigateway/latest/developerguide/rest-api-jwt-authorizer-create.html).
+
+```hcl
+oidc_issuers = {
+  team = {
+    issuer    = "https://login.example.org/tenant/"
+    audiences = ["aiws-dev"]
+    claims    = { aiws_access = "granted" }
+    enabled   = false
+  }
+}
+```
+
+Configure up to nine external providers. Require at least one issuer-controlled
+string claim per provider, such as `claims = { sub = "<user-id>" }` for a single
+user. All configured claims must match exactly, including case. Arrays, booleans
+and scope rules are not supported here. Access grants all three JWT routes.
+Do not put credentials in Terraform.
+
+1. Apply with `enabled = false` (the default). Terraform includes the issuer URL
+   in `AIWS_SIWC_JWT_ISSUERS` on `$LATEST` without enabling it on the REST API.
+2. [Release SIWC](#deploy-or-roll-back) so `green` knows the new issuer. Check
+   that AWS JWT and API-key requests still work.
+3. Set `enabled = true` and apply again. Use the [validation requests](#enable-the-endpoint)
+   with a provider-issued Bearer token. Check that an untrusted issuer or wrong
+   audience returns `401` and a missing required access claim returns `403`.
+4. Create a [message thread](#message-threads) with one token and continue it
+   with a fresh token for the same user, sending only new messages. Confirm the
+   same DynamoDB row advances. An otherwise authorized caller with a different
+   `iss` or `sub` must get `thread_not_found` for a valid, unspent cursor.
+   Repeat in staging before production.
+
+To revoke access, disable the issuer and apply. **Disable all external issuers
+before rolling back to an AWS-only Lambda**: older binaries assume every JWT
+came from AWS. To remove an issuer from Lambda too, delete its entry and release
+again after applying Terraform.
 
 ## Client keys and usage
 
@@ -297,7 +344,7 @@ unset jwt
 ```
 
 Expect `403` without a key and `401` for a missing or malformed JWT. A signed
-JWT with the wrong subject gets `403`. With the matching credential, expect
+AWS JWT with the wrong role gets `403`. With the matching credential, expect
 `422` for Responses and `400` for Chat Completions or Messages on either prefix.
 
 To disable access, set the flag to `false` and update the mapping assertion.
@@ -307,11 +354,12 @@ the GitHub workflow rejects them.
 
 ## Configure Pi
 
-The [example models.json](../../../examples/pi/models.json) includes two dev providers.
-Run from the repository root and select the provider explicitly so Pi doesn't
-choose Amazon Bedrock when `AWS_PROFILE` is set. For staging or production,
-change the selected provider's `baseUrl` to the [matching domain](../../../bootstrap/DEPLOY.md),
-keep its path, and use credentials from that account.
+The [example models.json](../../../examples/pi/models.json) includes `aiws` (JWT)
+and `aiws-api-key`, both pointing to production. Before running the examples
+below, change the selected provider's `baseUrl` to the [matching domain](../../../bootstrap/DEPLOY.md),
+keep its path, and use credentials for that environment. Run from the repository
+root and select the provider explicitly so Pi doesn't choose Amazon Bedrock
+when `AWS_PROFILE` is set.
 
 ### API key
 
@@ -321,12 +369,14 @@ keep its path, and use credentials from that account.
 
 ```sh
 PI_CODING_AGENT_DIR=examples/pi \
-  pi --model aiws-dev-siwc-api-key/gpt-6.3-astra -p Hi
+  pi --model aiws-api-key/gpt-6.3-astra -p Hi
 ```
 
 ### JWT
 
-[Configure a JWT role profile](../account-baseline/DEPLOY.md#request-a-proxy-jwt)
+For [external OIDC](#external-oidc-issuers), set `AIWS_GATEWAY_KEY` to the raw
+JWT from your provider instead of running the AWS issuance script. For AWS,
+[configure a JWT role profile](../account-baseline/DEPLOY.md#request-a-proxy-jwt)
 for the provider's environment. These examples set the raw token and Pi
 configuration directory in a child shell without changing your session:
 
@@ -334,7 +384,7 @@ configuration directory in a child shell without changing your session:
 (
   AIWS_GATEWAY_KEY=$(sh scripts/issue_jwt.sh aiws-dev-jwt) || exit 1
   export AIWS_GATEWAY_KEY PI_CODING_AGENT_DIR=examples/pi
-  pi --model aiws-dev-siwc/gpt-6.3-astra -p Hi
+  pi --model aiws/gpt-6.3-astra -p Hi
 )
 ```
 
@@ -343,14 +393,14 @@ pwsh -NoProfile -Command {
     $ErrorActionPreference = 'Stop'
     $env:AIWS_GATEWAY_KEY = ./scripts/issue_jwt.ps1 aiws-dev-jwt
     $env:PI_CODING_AGENT_DIR = 'examples/pi'
-    pi --model aiws-dev-siwc/gpt-6.3-astra -p Hi
+    pi --model aiws/gpt-6.3-astra -p Hi
 }
 ```
 
 The JWT provider sends `Authorization: Bearer …` to `/siwc/jwt/v1/messages`.
 It sets `apiKey` to `unused` so Pi never sends the JWT as `X-API-Key`.
 
-For longer sessions, merge the `aiws-dev-siwc` provider into `~/.pi/agent/models.json`.
+For longer AWS sessions, merge the `aiws` provider into `~/.pi/agent/models.json`.
 To get a fresh JWT per request, replace the following fields and use your
 JWT profile name:
 
@@ -365,14 +415,15 @@ JWT profile name:
 ```
 
 ```sh
-pi --list-models aiws-dev-siwc
-pi --model aiws-dev-siwc/gpt-6.3-astra
+pi --list-models aiws
+pi --model aiws/gpt-6.3-astra
 ```
 
 ### Message threads
 
-The Pi examples send the full conversation by default. To opt into server-side
-history on `/v1/messages`, roll out one environment at a time, starting with dev:
+The Pi examples enable server-side history on `/v1/messages` with
+`compat.supportsMessageThreads`. To enable storage, roll out one environment at a
+time, starting with dev:
 
 1. [Update bootstrap](../../../bootstrap/DEPLOY.md#deploy-bootstrap) once, preserving
    the GitHub OIDC mode. This extends the permissions boundary only for the SIWC
@@ -380,8 +431,7 @@ history on `/v1/messages`, roll out one environment at a time, starting with dev
 2. Apply Terraform to grant access and set `AIWS_SIWC_HISTORY_TABLE` and
    `AIWS_SIWC_HISTORY_BUCKET` on `$LATEST`. This does not change the live aliases.
 3. [Release SIWC](#deploy-or-roll-back) to publish the configuration and code together.
-4. Set `compat.supportsMessageThreads` to `true` on the matching Pi provider.
-   Verify two turns in one session before advancing to the next environment.
+4. Verify two turns in one session before advancing to the next environment.
    Check that the DynamoDB row advances to a new `head_id` and records the
    previous one as `parent_id`. A reply alone is not proof: Pi can retry with
    the full transcript.
@@ -401,8 +451,10 @@ its transcript if a cursor is missing. With neither storage setting (older
 configurations), Lambda returns `thread_unsupported_request` and Pi retries
 statelessly. Configuring only one setting is a startup error.
 
-Use a separate API key per client. For JWTs, the role `sub` is shared, so Lambda
-uses the [Identity Center store and user IDs](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_outbound_token_claims.html)
+Use a separate API key per client. For [external OIDC](#external-oidc-issuers),
+Lambda scopes history to the exact `(iss, sub)` pair, independent of `jti` and
+email. Changing issuers or subjects requires replay. For AWS JWTs, the role `sub`
+is shared, so Lambda uses the [Identity Center store and user IDs](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_outbound_token_claims.html)
 when API Gateway supplies both. Otherwise history is scoped to the token's `jti`:
 a fresh token requires replay, so leave threads off when minting a new token per
 request without a stable identity. If neither identity is available, only stateless
@@ -464,7 +516,8 @@ In GitHub, run **Actions → Release SIWC → Run workflow** on `main`, select
   dependency lock before building the ZIP. Publishing requires approval.
   Run `mise run --silent siwc:check` to repeat these checks locally. Terraform
   checks stay in [CI](../../../.github/workflows/ci.yml), not the release build.
-- **rollback** skips the build. [Prepare SSM first](#roll-back-to-an-ssm-only-version)
+- **rollback** skips the build. Before rolling back, [disable external issuers](#external-oidc-issuers)
+  the target doesn't support and [prepare SSM](#roll-back-to-an-ssm-only-version)
   if the target is SSM-only. Enter the previous green version number from the
   deployment summary in `rollback_version`. The first release has no rollback target.
 
