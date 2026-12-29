@@ -35,7 +35,7 @@ module "proxy_api" {
   custom_domain_name       = module.account_baseline.proxy_domain.name
   permissions_boundary_arn = module.account_baseline.permissions_boundary_arn
   throttling               = { rate = 1, burst = 5 }
-  usage_plan               = { daily_quota = 1000, clients = ["pi"] }
+  usage_plan               = { daily_quota = 100000, clients = ["pi", "moly"] }
   jwt = {
     issuer   = module.account_baseline.outbound_oidc_issuer
     audience = module.account_baseline.jwt_role.audience
